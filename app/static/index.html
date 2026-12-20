@@ -1,0 +1,2695 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>TensorBoard Mobile Viewer</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.6.0/dist/echarts.min.js"></script>
+<style>
+:root {
+  --bg: #f4f6f9;
+  --surface: #ffffff;
+  --surface-2: #eef2f6;
+  --border: #d8e0ea;
+  --text: #111827;
+  --text-muted: #526071;
+  --accent: #2563eb;
+  --accent-bg: rgba(37, 99, 235, 0.10);
+  --purple: #7c3aed;
+  --purple-bg: rgba(124, 58, 237, 0.10);
+  --danger: #dc2626;
+  --danger-bg: rgba(220, 38, 38, 0.10);
+  --banner-bg: #dbeafe;
+  --banner-text: #1e40af;
+  --shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+  --radius: 12px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f141c;
+    --surface: #18202c;
+    --surface-2: #222d3d;
+    --border: #2e3b4e;
+    --text: #f1f5f9;
+    --text-muted: #94a3b8;
+    --accent: #60a5fa;
+    --accent-bg: rgba(96, 165, 250, 0.16);
+    --purple: #a78bfa;
+    --purple-bg: rgba(167, 139, 250, 0.16);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.16);
+    --banner-bg: #1e3a5f;
+    --banner-text: #bfdbfe;
+    --shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+  }
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+button, input, select {
+  font: inherit;
+  color: inherit;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Sticky Global Header */
+.global-bar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  padding: 8px 10px;
+}
+
+.global-bar-inner {
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bar-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.bar-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.run-chip {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 5px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent);
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.run-chip.global-chip {
+  border-color: var(--purple);
+  background: var(--purple-bg);
+  color: var(--purple);
+  flex: 0.85;
+}
+
+.chip-label {
+  font-size: 10px;
+  font-weight: 700;
+  opacity: 0.88;
+  flex-shrink: 0;
+  text-transform: uppercase;
+}
+
+.chip-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 600;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn:active {
+  opacity: 0.75;
+}
+
+.btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.btn-danger {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.btn-danger-solid {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+
+.btn-toggle-on {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.search-input {
+  flex: 1;
+  min-width: 110px;
+  min-height: 44px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 14px;
+}
+
+.ema-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 8px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.ema-box label {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.ema-box input[type="range"] {
+  width: 82px;
+  height: 32px;
+  accent-color: var(--accent);
+}
+
+.ema-val {
+  width: 40px;
+  text-align: right;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.new-run-banner {
+  display: none;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: none;
+  border-radius: 10px;
+  background: var(--banner-bg);
+  color: var(--banner-text);
+  font-weight: 600;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.new-run-banner.visible {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Main single-column card list */
+.main {
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 10px 10px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.status-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
+.status-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.link-btn {
+  min-height: 36px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.empty-state {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 32px 16px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+/* Collapsible Tag Group */
+.tag-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.group-header {
+  width: 100%;
+  min-height: 48px;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.group-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.group-chevron {
+  font-size: 13px;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+  display: inline-block;
+  width: 16px;
+  text-align: center;
+}
+
+.tag-group.expanded .group-chevron {
+  transform: rotate(90deg);
+}
+
+.group-name {
+  font-size: 14px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-count {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.group-body {
+  display: none;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tag-group.expanded .group-body {
+  display: flex;
+}
+
+/* Tag Card */
+.tag-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.tag-card.pinned {
+  border-color: var(--accent);
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px 6px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tag-title {
+  font-weight: 700;
+  font-size: 14px;
+  word-break: break-all;
+  flex: 1;
+  min-width: 0;
+}
+
+.card-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.icon-btn {
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  cursor: pointer;
+}
+
+.icon-btn.active {
+  color: var(--accent);
+  background: var(--accent-bg);
+  border-color: var(--accent);
+}
+
+/* Latest values table */
+.latest-table-wrap {
+  overflow-x: auto;
+  padding: 6px 10px 0;
+}
+
+.latest-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.latest-table th {
+  text-align: left;
+  color: var(--text-muted);
+  font-weight: 600;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.latest-table th.num,
+.latest-table td.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.latest-table td {
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--surface-2);
+  vertical-align: middle;
+}
+
+.latest-table tr:last-child td {
+  border-bottom: none;
+}
+
+.run-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  max-width: 210px;
+}
+
+.run-cell-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.color-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.pill {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--accent-bg);
+  color: var(--accent);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.pill-global {
+  background: var(--purple-bg);
+  color: var(--purple);
+}
+
+/* Per-chart toolbar: X-axis & Mobile X/Y Zoom */
+.chart-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px 0;
+  flex-wrap: wrap;
+}
+
+.seg-group {
+  display: inline-flex;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  background: var(--surface-2);
+}
+
+.seg-btn {
+  min-height: 44px;
+  padding: 0 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.seg-btn.active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.zoom-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.zoom-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.zoom-btn.active {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* Chart area */
+.chart-container {
+  width: 100%;
+  height: clamp(170px, 25vh, 210px);
+  padding: 4px 6px 0;
+  touch-action: pan-y;
+}
+
+.chart-container.zoom-active {
+  height: clamp(220px, 32vh, 270px);
+  touch-action: none;
+}
+
+.card-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 10px;
+}
+
+.card-footer .btn {
+  flex: 1;
+}
+
+/* Bottom Sheet */
+.sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.5);
+  display: none;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.sheet-backdrop.open {
+  display: flex;
+}
+
+.sheet {
+  width: 100%;
+  max-width: 780px;
+  max-height: 85dvh;
+  background: var(--surface);
+  border-radius: 16px 16px 0 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  animation: slideUp 0.18s ease-out;
+}
+
+@keyframes slideUp {
+  from { transform: translateY(32px); opacity: 0.6; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+.sheet-header {
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sheet-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sheet-title {
+  font-size: 15px;
+  font-weight: 700;
+  margin: 0;
+}
+
+.sheet-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.sheet-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px 8px;
+}
+
+.run-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 52px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.run-option:active {
+  background: var(--surface-2);
+}
+
+.run-option input[type="checkbox"],
+.run-option input[type="radio"] {
+  width: 22px;
+  height: 22px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.run-option-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.run-option-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.run-option-name {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-option-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.sheet-footer {
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface);
+}
+
+.sheet-footer .btn {
+  flex: 1;
+}
+
+.confirm-body {
+  padding: 16px 14px;
+  font-size: 14px;
+  color: var(--text);
+}
+
+/* Fullscreen Detail Modal */
+.detail-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: var(--surface);
+  display: none;
+  flex-direction: column;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.detail-modal.open {
+  display: flex;
+}
+
+.detail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.detail-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 12px;
+}
+
+.control-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.control-group select,
+.control-group input[type="number"] {
+  min-height: 40px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.control-group input[type="number"] {
+  width: 78px;
+}
+
+.detail-chart {
+  flex: 1;
+  width: 100%;
+  min-height: 240px;
+  padding: 8px;
+  touch-action: none;
+}
+</style>
+</head>
+<body>
+
+<header class="global-bar">
+  <div class="global-bar-inner">
+    <div class="bar-row">
+      <button id="baseChipBtn" class="run-chip" type="button" aria-label="Select base run">
+        <span class="chip-label">Base</span>
+        <span id="baseChipText" class="chip-value">Loading...</span>
+      </button>
+      <button id="globalChipBtn" class="run-chip global-chip" type="button" aria-label="Select global runs">
+        <span class="chip-label">Global</span>
+        <span id="globalChipText" class="chip-value">0</span>
+      </button>
+      <button id="globalResetBtn" class="btn btn-danger" type="button" title="Reset all">Reset</button>
+      <button id="autoRefreshBtn" class="btn btn-toggle-on" type="button" aria-pressed="true">Auto</button>
+    </div>
+    <div class="bar-row-wrap">
+      <input id="tagSearchInput" class="search-input" type="search" placeholder="Search tags..." autocomplete="off">
+      <button id="hideOutliersBtn" class="btn" type="button" aria-pressed="false" title="Hide extreme Y-axis outliers while keeping base run latest value visible">Hide Outliers</button>
+      <button id="baseRangeBtn" class="btn" type="button" aria-pressed="false" title="Clip X-axis and Y-scaling to the Base Run range">Base Range</button>
+      <div class="ema-box" title="Log-scaled TensorBoard EMA smoothing weight (0.000 to 0.999)">
+        <label for="emaSlider">EMA</label>
+        <input id="emaSlider" type="range" min="0" max="100" step="1" value="0">
+        <span id="emaValue" class="ema-val mono">0.000</span>
+      </div>
+    </div>
+    <button id="newRunBanner" class="new-run-banner" type="button">
+      <span id="newRunBannerText">New run detected</span>
+      <span>Select Base →</span>
+    </button>
+  </div>
+</header>
+
+<main class="main">
+  <div class="status-bar">
+    <span id="statusSummary">Loading...</span>
+    <div class="status-actions">
+      <button id="expandAllBtn" class="link-btn" type="button">Expand All</button>
+      <button id="collapseAllBtn" class="link-btn" type="button">Collapse All</button>
+      <span id="lastUpdated" class="mono"></span>
+    </div>
+  </div>
+  <div id="cardList"></div>
+</main>
+
+<!-- Shared Run Selection Bottom Sheet (Base / Global / Compare A(tag)) -->
+<div id="runSheetBackdrop" class="sheet-backdrop" role="dialog" aria-modal="true">
+  <div class="sheet">
+    <div class="sheet-header">
+      <div class="sheet-title-row">
+        <h2 id="runSheetTitle" class="sheet-title">Select Runs</h2>
+        <span id="runSheetCount" class="sheet-hint mono"></span>
+      </div>
+      <div id="runSheetHint" class="sheet-hint"></div>
+      <input id="runSheetSearch" class="search-input" type="search" placeholder="Filter runs..." autocomplete="off">
+    </div>
+    <div id="runSheetList" class="sheet-list"></div>
+    <div class="sheet-footer">
+      <button id="runSheetCancel" class="btn" type="button">Cancel</button>
+      <button id="runSheetConfirm" class="btn btn-primary" type="button">Apply</button>
+    </div>
+  </div>
+</div>
+
+<!-- Global Reset Confirmation Bottom Sheet -->
+<div id="resetSheetBackdrop" class="sheet-backdrop" role="dialog" aria-modal="true">
+  <div class="sheet">
+    <div class="sheet-header">
+      <h2 class="sheet-title">Confirm Global Reset</h2>
+    </div>
+    <div id="resetConfirmBody" class="confirm-body"></div>
+    <div class="sheet-footer">
+      <button id="resetSheetCancel" class="btn" type="button">Cancel</button>
+      <button id="resetSheetConfirm" class="btn btn-danger-solid" type="button">Reset All</button>
+    </div>
+  </div>
+</div>
+
+<!-- Fullscreen Detail Modal -->
+<div id="detailModal" class="detail-modal" role="dialog" aria-modal="true">
+  <div class="detail-header">
+    <span id="detailTitle" class="tag-title"></span>
+    <div style="display:flex;gap:6px;">
+      <button id="detailResetZoomBtn" class="btn" type="button">Reset Zoom</button>
+      <button id="detailCloseBtn" class="btn" type="button">Close</button>
+    </div>
+  </div>
+  <div class="detail-controls">
+    <div class="control-group">
+      <label for="detailXAxis">X-Axis:</label>
+      <select id="detailXAxis">
+        <option value="step">Step</option>
+        <option value="rel">Relative Time</option>
+        <option value="wall">Wall Time</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label for="detailYScale">Y-Axis:</label>
+      <select id="detailYScale">
+        <option value="auto">Auto</option>
+        <option value="linear">Linear (0)</option>
+        <option value="log">Log</option>
+        <option value="manual">Manual</option>
+      </select>
+      <input id="detailYMin" class="mono" type="number" step="any" placeholder="Y min" style="display:none">
+      <input id="detailYMax" class="mono" type="number" step="any" placeholder="Y max" style="display:none">
+    </div>
+    <div class="control-group">
+      <label>Step:</label>
+      <input id="detailStepMin" class="mono" type="number" placeholder="min">
+      <span>–</span>
+      <input id="detailStepMax" class="mono" type="number" placeholder="max">
+    </div>
+    <label class="control-group" style="min-height:40px;cursor:pointer;">
+      <input id="detailShowRaw" type="checkbox">
+      <span>Show raw</span>
+    </label>
+  </div>
+  <div id="detailChart" class="detail-chart"></div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const STORAGE_KEY = "tb_mobile_viewer_state_v3";
+  const POLL_INTERVAL_MS = 15000;
+  const MAX_POINTS = 1500;
+
+  const PALETTE = [
+    "#2563eb", "#ea580c", "#16a34a", "#9333ea",
+    "#e11d48", "#0891b2", "#ca8a04", "#4f46e5",
+    "#059669", "#db2777", "#0284c7", "#d97706",
+    "#7c3aed", "#dc2626", "#0d9488", "#65a30d"
+  ];
+
+  // Log-scaled slider (0..100) <-> TensorBoard EMA weight (0.000..0.999)
+  // w = 1 - 10^(-3 * pos/100): pos=33 -> 0.900, pos=50 -> 0.968, pos=67 -> 0.990, pos=100 -> 0.999
+  function sliderPosToEma(pos) {
+    const p = Number(pos);
+    if (!Number.isFinite(p) || p <= 0) return 0;
+    if (p >= 100) return 0.999;
+    return Math.round((1 - Math.pow(10, -3 * (p / 100))) * 1000) / 1000;
+  }
+
+  function emaToSliderPos(w) {
+    if (!Number.isFinite(w) || w <= 0) return 0;
+    const clamped = Math.min(0.999, Math.max(0, w));
+    return Math.round((-Math.log10(1 - clamped) / 3) * 100);
+  }
+
+  const state = {
+    runs: [],                   // [{run, last_wall_time, max_step, tags}] newest first
+    runMap: new Map(),          // run -> summary
+    knownRuns: new Set(),
+    tags: [],                   // [{tag, runs}]
+    baseRun: null,              // Single primary base run (always 1 when runs exist)
+    globalRuns: [],             // Multi-select global runs shown across all tags
+    A: {},                      // tag -> [run, ...] per-tag comparison runs
+    pinned: new Set(),          // pinned tags (shown in Pinned group AND kept in original group)
+    ema: 0,                     // 0..0.999
+    hideOutliers: false,        // sticky Y outlier suppression
+    baseRangeOnly: false,       // sticky clip to baseRun X range
+    searchQuery: "",            // not persisted
+    autoRefresh: true,
+    expandedGroups: new Set(),  // collapsed by default
+    cardXMode: new Map(),       // tag -> "step" | "rel"
+    cardZoomActive: new Set(),  // cardKey -> active zoom sliders
+    cardXZoom: new Map(),       // cardKey -> {start: 0..100, end: 0..100}
+    cardYZoom: new Map(),       // cardKey -> {start: 0..100, end: 0..100}
+    seriesCache: new Map(),     // `${run}\0${tag}` -> [[step, value, wall_time, rel_time], ...]
+    legendHidden: new Map(),    // tag -> Set(run)
+    visibleCards: new Map(),    // cardKey -> tag
+    charts: new Map(),          // cardKey -> echarts instance
+    cardDataCache: new Map(),   // cardKey -> {xMin, xMax, seriesData, baseLatestY} for Y-rescaling
+    pendingFetchKeys: new Set(),
+    sheetMode: null,            // "base" | "global" | "compare"
+    sheetTargetTag: null,
+    sheetDraftSet: new Set(),
+    sheetDraftBase: null,
+    detailTag: null,
+    detailChart: null,
+    detailXZoom: { start: 0, end: 100 },
+    detailYZoom: { start: 0, end: 100 },
+    detailDataCache: null,
+    pollTimer: null
+  };
+
+  const dom = {
+    baseChipBtn: document.getElementById("baseChipBtn"),
+    baseChipText: document.getElementById("baseChipText"),
+    globalChipBtn: document.getElementById("globalChipBtn"),
+    globalChipText: document.getElementById("globalChipText"),
+    globalResetBtn: document.getElementById("globalResetBtn"),
+    autoRefreshBtn: document.getElementById("autoRefreshBtn"),
+    tagSearchInput: document.getElementById("tagSearchInput"),
+    hideOutliersBtn: document.getElementById("hideOutliersBtn"),
+    baseRangeBtn: document.getElementById("baseRangeBtn"),
+    emaSlider: document.getElementById("emaSlider"),
+    emaValue: document.getElementById("emaValue"),
+    newRunBanner: document.getElementById("newRunBanner"),
+    newRunBannerText: document.getElementById("newRunBannerText"),
+    statusSummary: document.getElementById("statusSummary"),
+    expandAllBtn: document.getElementById("expandAllBtn"),
+    collapseAllBtn: document.getElementById("collapseAllBtn"),
+    lastUpdated: document.getElementById("lastUpdated"),
+    cardList: document.getElementById("cardList"),
+    runSheetBackdrop: document.getElementById("runSheetBackdrop"),
+    runSheetTitle: document.getElementById("runSheetTitle"),
+    runSheetCount: document.getElementById("runSheetCount"),
+    runSheetHint: document.getElementById("runSheetHint"),
+    runSheetSearch: document.getElementById("runSheetSearch"),
+    runSheetList: document.getElementById("runSheetList"),
+    runSheetCancel: document.getElementById("runSheetCancel"),
+    runSheetConfirm: document.getElementById("runSheetConfirm"),
+    resetSheetBackdrop: document.getElementById("resetSheetBackdrop"),
+    resetConfirmBody: document.getElementById("resetConfirmBody"),
+    resetSheetCancel: document.getElementById("resetSheetCancel"),
+    resetSheetConfirm: document.getElementById("resetSheetConfirm"),
+    detailModal: document.getElementById("detailModal"),
+    detailTitle: document.getElementById("detailTitle"),
+    detailResetZoomBtn: document.getElementById("detailResetZoomBtn"),
+    detailCloseBtn: document.getElementById("detailCloseBtn"),
+    detailXAxis: document.getElementById("detailXAxis"),
+    detailYScale: document.getElementById("detailYScale"),
+    detailYMin: document.getElementById("detailYMin"),
+    detailYMax: document.getElementById("detailYMax"),
+    detailStepMin: document.getElementById("detailStepMin"),
+    detailStepMax: document.getElementById("detailStepMax"),
+    detailShowRaw: document.getElementById("detailShowRaw"),
+    detailChart: document.getElementById("detailChart")
+  };
+
+  function runColor(runName) {
+    let h = 2166136261;
+    for (let i = 0; i < runName.length; i++) {
+      h ^= runName.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return PALETTE[(h >>> 0) % PALETTE.length];
+  }
+
+  function seriesKey(run, tag) {
+    return run + "\0" + tag;
+  }
+
+  function makeCardKey(groupId, tag) {
+    return `${groupId}::${tag}`;
+  }
+
+  function isDarkMode() {
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function formatNumber(val) {
+    if (val === null || val === undefined || !Number.isFinite(val)) return "—";
+    const abs = Math.abs(val);
+    if (abs === 0) return "0";
+    if (abs >= 1e5 || abs < 1e-3) return val.toExponential(3);
+    return Number(val.toPrecision(5)).toString();
+  }
+
+  function formatStep(step) {
+    if (step === null || step === undefined) return "—";
+    return Number(step).toLocaleString("en-US");
+  }
+
+  function formatTime(epochSec) {
+    if (!epochSec || epochSec <= 0) return "—";
+    const d = new Date(epochSec * 1000);
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    return `${mm}/${dd} ${hh}:${mi}`;
+  }
+
+  function formatDuration(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "0s";
+    if (sec < 60) return `${sec.toFixed(0)}s`;
+    if (sec < 3600) return `${(sec / 60).toFixed(1)}m`;
+    return `${(sec / 3600).toFixed(2)}h`;
+  }
+
+  // Exact TensorBoard bias-corrected EMA
+  function applyEMA(points, weight) {
+    if (!weight || weight <= 0 || points.length === 0) {
+      return points.map(p => p[1]);
+    }
+    const out = new Array(points.length);
+    let last = 0;
+    let accum = 0;
+    for (let i = 0; i < points.length; i++) {
+      const val = points[i][1];
+      last = last * weight + (1 - weight) * val;
+      accum = accum * weight + (1 - weight);
+      out[i] = accum > 0 ? last / accum : val;
+    }
+    return out;
+  }
+
+  // Displayed runs for tag T = {baseRun} ∪ globalRuns ∪ A(T)
+  function getDisplayedRunsForTag(tag) {
+    const out = [];
+    const seen = new Set();
+    if (state.baseRun) {
+      seen.add(state.baseRun);
+      out.push(state.baseRun);
+    }
+    for (const r of state.globalRuns) {
+      if (!seen.has(r)) {
+        seen.add(r);
+        out.push(r);
+      }
+    }
+    const added = state.A[tag] || [];
+    for (const r of added) {
+      if (!seen.has(r)) {
+        seen.add(r);
+        out.push(r);
+      }
+    }
+    return out;
+  }
+
+  function computeBaseRangeBounds(rawMin, rawMax) {
+    const span = rawMax - rawMin;
+    const buf = span > 0 ? span * 0.10 : Math.max(Math.abs(rawMax) * 0.10, 1);
+    const min = rawMin >= 0 ? Math.max(0, rawMin - buf) : rawMin - buf;
+    const max = rawMax + buf;
+    return { min, max };
+  }
+
+  // Z-index priority: Base Run always strictly on top (z=20), Global runs (z=10), Compare runs (z=2)
+  function runZIndex(run) {
+    if (run === state.baseRun) return 20;
+    if (state.globalRuns.includes(run)) return 10;
+    return 2;
+  }
+
+  // Compute Y bounds for a given X window [winXMin, winXMax], honoring Hide Outliers & base latest protection
+  function computeYBoundsForXWindow(seriesList, winXMin, winXMax, hideOutliers, baseLatestY) {
+    const ys = [];
+    for (const s of seriesList) {
+      if (!s.visible) continue;
+      for (const pt of s.data) {
+        const x = pt[0];
+        const y = pt[1];
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        if (winXMin !== null && x < winXMin) continue;
+        if (winXMax !== null && x > winXMax) continue;
+        ys.push(y);
+      }
+    }
+    if (ys.length === 0) return null;
+
+    if (!hideOutliers || ys.length < 5) {
+      let lo = ys[0];
+      let hi = ys[0];
+      for (let i = 1; i < ys.length; i++) {
+        if (ys[i] < lo) lo = ys[i];
+        if (ys[i] > hi) hi = ys[i];
+      }
+      const span = hi - lo;
+      const pad = span > 0 ? span * 0.05 : Math.max(Math.abs(hi) * 0.05, 1e-4);
+      return { min: lo - pad, max: hi + pad };
+    }
+
+    ys.sort((a, b) => a - b);
+    const n = ys.length;
+    const q = (p) => {
+      const idx = (n - 1) * p;
+      const loIdx = Math.floor(idx);
+      const hiIdx = Math.ceil(idx);
+      if (loIdx === hiIdx) return ys[loIdx];
+      return ys[loIdx] + (ys[hiIdx] - ys[loIdx]) * (idx - loIdx);
+    };
+
+    const q05 = q(0.05);
+    const q25 = q(0.25);
+    const q75 = q(0.75);
+    const q95 = q(0.95);
+    const iqr = q75 - q25;
+
+    let lo = iqr > 0 ? Math.max(q05, q25 - 1.5 * iqr) : q05;
+    let hi = iqr > 0 ? Math.min(q95, q75 + 1.5 * iqr) : q95;
+    if (hi <= lo) {
+      lo = q05;
+      hi = q95;
+    }
+
+    // Never hide the Base Run's latest value
+    if (baseLatestY !== null && Number.isFinite(baseLatestY)) {
+      if (baseLatestY < lo) lo = baseLatestY;
+      if (baseLatestY > hi) hi = baseLatestY;
+    }
+
+    const span = hi - lo;
+    const pad = span > 0 ? span * 0.08 : Math.max(Math.abs(hi) * 0.05, 1e-4);
+    return { min: lo - pad, max: hi + pad };
+  }
+
+  function getTagGroupName(tag) {
+    const slash = tag.indexOf("/");
+    return slash > 0 ? tag.slice(0, slash) : "other";
+  }
+
+  function groupOrderKey(groupName) {
+    if (groupName === "__pinned__") return [0, ""];
+    if (groupName === "val") return [1, groupName];
+    if (groupName === "train") return [2, groupName];
+    if (groupName === "other") return [4, groupName];
+    return [3, groupName];
+  }
+
+  function compareTuples(a, b) {
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] < b[i]) return -1;
+      if (a[i] > b[i]) return 1;
+    }
+    return 0;
+  }
+
+  // Build "/" prefix groups. Pinned tags appear in Pinned group AND stay in their original group!
+  function buildGroupedTags() {
+    const q = state.searchQuery.trim().toLowerCase();
+    const filtered = state.tags
+      .map(t => t.tag)
+      .filter(tag => !q || tag.toLowerCase().includes(q));
+
+    const groups = new Map();
+    const pinnedList = [];
+
+    for (const tag of filtered) {
+      if (state.pinned.has(tag)) pinnedList.push(tag);
+      const gName = getTagGroupName(tag);
+      if (!groups.has(gName)) groups.set(gName, []);
+      groups.get(gName).push(tag);
+    }
+
+    if (pinnedList.length > 0) {
+      groups.set("__pinned__", pinnedList);
+    }
+
+    const sortedGroupNames = Array.from(groups.keys()).sort((a, b) =>
+      compareTuples(groupOrderKey(a), groupOrderKey(b))
+    );
+
+    return sortedGroupNames.map(name => ({
+      id: name,
+      label: name === "__pinned__" ? "Pinned" : (name === "other" ? "Other" : `${name}/`),
+      tags: groups.get(name).sort((a, b) => a.localeCompare(b))
+    }));
+  }
+
+  // Persistence: URL query + localStorage (excluding searchQuery)
+  function saveState() {
+    const cleanA = {};
+    for (const [tag, list] of Object.entries(state.A)) {
+      if (Array.isArray(list) && list.length > 0) cleanA[tag] = list;
+    }
+    const payload = {
+      baseRun: state.baseRun,
+      globalRuns: state.globalRuns,
+      A: cleanA,
+      pinned: Array.from(state.pinned),
+      ema: state.ema,
+      hideOutliers: state.hideOutliers,
+      baseRangeOnly: state.baseRangeOnly
+    };
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch (_) {}
+
+    const params = new URLSearchParams();
+    if (state.baseRun) params.set("b", state.baseRun);
+    if (state.globalRuns.length > 0) params.set("g", state.globalRuns.join(","));
+    if (Object.keys(cleanA).length > 0) params.set("a", JSON.stringify(cleanA));
+    if (state.pinned.size > 0) params.set("pin", Array.from(state.pinned).join(","));
+    if (state.ema > 0) params.set("ema", state.ema.toFixed(3));
+    if (state.hideOutliers) params.set("out", "1");
+    if (state.baseRangeOnly) params.set("br", "1");
+    const qs = params.toString();
+    const newUrl = qs ? `${location.pathname}?${qs}` : location.pathname;
+    try {
+      history.replaceState(null, "", newUrl);
+    } catch (_) {}
+  }
+
+  function loadPersistedState() {
+    const params = new URLSearchParams(location.search);
+    const hasUrlState =
+      params.has("b") || params.has("g") || params.has("a") ||
+      params.has("pin") || params.has("ema") || params.has("out") || params.has("br");
+    let raw = null;
+
+    if (hasUrlState) {
+      raw = {};
+      if (params.has("b")) raw.baseRun = params.get("b");
+      if (params.has("g")) raw.globalRuns = params.get("g").split(",").filter(Boolean);
+      if (params.has("a")) {
+        try { raw.A = JSON.parse(params.get("a")); } catch (_) { raw.A = {}; }
+      }
+      if (params.has("pin")) raw.pinned = params.get("pin").split(",").filter(Boolean);
+      if (params.has("ema")) raw.ema = parseFloat(params.get("ema"));
+      if (params.has("out")) raw.hideOutliers = params.get("out") === "1";
+      if (params.has("br")) raw.baseRangeOnly = params.get("br") === "1";
+    } else {
+      try {
+        const stored = localStorage.getItem(STORAGE_KEY);
+        if (stored) raw = JSON.parse(stored);
+      } catch (_) {}
+    }
+
+    const validRuns = new Set(state.runs.map(r => r.run));
+    const latestRun = state.runs.length > 0 ? state.runs[0].run : null;
+
+    if (raw && typeof raw.baseRun === "string" && validRuns.has(raw.baseRun)) {
+      state.baseRun = raw.baseRun;
+    } else {
+      state.baseRun = latestRun;
+    }
+
+    if (raw && Array.isArray(raw.globalRuns)) {
+      state.globalRuns = raw.globalRuns.filter(r => validRuns.has(r));
+    } else {
+      state.globalRuns = [];
+    }
+
+    state.A = {};
+    if (raw && raw.A && typeof raw.A === "object") {
+      for (const [tag, list] of Object.entries(raw.A)) {
+        if (Array.isArray(list)) {
+          const valid = list.filter(r => validRuns.has(r));
+          if (valid.length > 0) state.A[tag] = valid;
+        }
+      }
+    }
+
+    state.pinned = new Set(raw && Array.isArray(raw.pinned) ? raw.pinned : []);
+    const ema = raw && Number.isFinite(raw.ema) ? Math.min(0.999, Math.max(0, raw.ema)) : 0;
+    state.ema = Math.round(ema * 1000) / 1000;
+    state.hideOutliers = Boolean(raw && raw.hideOutliers);
+    state.baseRangeOnly = Boolean(raw && raw.baseRangeOnly);
+
+    dom.emaSlider.value = String(emaToSliderPos(state.ema));
+    dom.emaValue.textContent = state.ema.toFixed(3);
+  }
+
+  function updateGlobalBar() {
+    dom.baseChipText.textContent = state.baseRun || "No runs";
+    if (state.globalRuns.length === 0) {
+      dom.globalChipText.textContent = "0";
+    } else if (state.globalRuns.length === 1) {
+      dom.globalChipText.textContent = state.globalRuns[0];
+    } else {
+      dom.globalChipText.textContent = `${state.globalRuns[0]} +${state.globalRuns.length - 1}`;
+    }
+
+    dom.globalResetBtn.disabled = state.runs.length === 0;
+    dom.autoRefreshBtn.textContent = state.autoRefresh ? "Auto: ON" : "Auto: OFF";
+    dom.autoRefreshBtn.classList.toggle("btn-toggle-on", state.autoRefresh);
+    dom.autoRefreshBtn.setAttribute("aria-pressed", String(state.autoRefresh));
+
+    dom.hideOutliersBtn.classList.toggle("btn-toggle-on", state.hideOutliers);
+    dom.hideOutliersBtn.setAttribute("aria-pressed", String(state.hideOutliers));
+
+    dom.baseRangeBtn.classList.toggle("btn-toggle-on", state.baseRangeOnly);
+    dom.baseRangeBtn.setAttribute("aria-pressed", String(state.baseRangeOnly));
+  }
+
+  // Batched series fetch
+  let fetchDebounceTimer = null;
+  function scheduleVisibleBatchFetch() {
+    if (fetchDebounceTimer) clearTimeout(fetchDebounceTimer);
+    fetchDebounceTimer = setTimeout(flushVisibleBatchFetch, 30);
+  }
+
+  async function flushVisibleBatchFetch() {
+    fetchDebounceTimer = null;
+    const reqs = [];
+    const reqSet = new Set();
+
+    const activeTags = new Set(state.visibleCards.values());
+    if (state.detailTag) activeTags.add(state.detailTag);
+
+    for (const tag of activeTags) {
+      for (const run of getDisplayedRunsForTag(tag)) {
+        const key = seriesKey(run, tag);
+        if (!state.seriesCache.has(key) && !state.pendingFetchKeys.has(key) && !reqSet.has(key)) {
+          reqSet.add(key);
+          state.pendingFetchKeys.add(key);
+          reqs.push({ run, tag });
+        }
+      }
+    }
+
+    if (reqs.length === 0) {
+      for (const [cardKey, tag] of state.visibleCards.entries()) {
+        renderTagCardContent(cardKey, tag);
+      }
+      if (state.detailTag) renderDetailChart();
+      return;
+    }
+
+    try {
+      const res = await fetch("/api/series", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requests: reqs, max_points: MAX_POINTS })
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const items = await res.json();
+      const affectedTags = new Set();
+      for (const item of items) {
+        const key = seriesKey(item.run, item.tag);
+        state.seriesCache.set(key, item.points || []);
+        state.pendingFetchKeys.delete(key);
+        affectedTags.add(item.tag);
+      }
+      for (const [cardKey, tag] of state.visibleCards.entries()) {
+        if (affectedTags.has(tag)) renderTagCardContent(cardKey, tag);
+      }
+      if (state.detailTag && affectedTags.has(state.detailTag)) {
+        renderDetailChart();
+      }
+    } catch (err) {
+      for (const r of reqs) state.pendingFetchKeys.delete(seriesKey(r.run, r.tag));
+      console.error("Failed to fetch series batch:", err);
+    }
+  }
+
+  const cardObserver = new IntersectionObserver(
+    (entries) => {
+      let newlyVisible = false;
+      for (const entry of entries) {
+        const cardKey = entry.target.dataset.cardKey;
+        const tag = entry.target.dataset.tag;
+        if (!cardKey || !tag) continue;
+        if (entry.isIntersecting) {
+          if (!state.visibleCards.has(cardKey)) {
+            state.visibleCards.set(cardKey, tag);
+            newlyVisible = true;
+          }
+        }
+      }
+      if (newlyVisible) scheduleVisibleBatchFetch();
+    },
+    { rootMargin: "240px 0px" }
+  );
+
+  function disposeCharts() {
+    for (const chart of state.charts.values()) chart.dispose();
+    state.charts.clear();
+    state.cardDataCache.clear();
+  }
+
+  function renderAllCardsForTag(tag) {
+    for (const [cardKey, t] of state.visibleCards.entries()) {
+      if (t === tag) renderTagCardContent(cardKey, tag);
+    }
+  }
+
+  function renderAllVisibleCards() {
+    for (const [cardKey, tag] of state.visibleCards.entries()) {
+      renderTagCardContent(cardKey, tag);
+    }
+  }
+
+  function createTagCardElement(groupId, tag) {
+    const cardKey = makeCardKey(groupId, tag);
+    const card = document.createElement("section");
+    card.className = "tag-card" + (state.pinned.has(tag) ? " pinned" : "");
+    card.dataset.cardKey = cardKey;
+    card.dataset.tag = tag;
+
+    const addedCount = (state.A[tag] || []).length;
+    const pinActive = state.pinned.has(tag);
+    const xMode = state.cardXMode.get(tag) || "step";
+    const zoomOn = state.cardZoomActive.has(cardKey);
+
+    card.innerHTML = `
+      <div class="card-header">
+        <div class="tag-title"></div>
+        <div class="card-header-actions">
+          <button type="button" class="icon-btn pin-btn ${pinActive ? "active" : ""}" aria-label="Pin tag" title="Pin tag">📌</button>
+          <button type="button" class="icon-btn expand-btn" aria-label="Fullscreen detail" title="Fullscreen detail">⛶</button>
+        </div>
+      </div>
+      <div class="latest-table-wrap">
+        <table class="latest-table">
+          <thead>
+            <tr>
+              <th>Run</th>
+              <th class="num">Step</th>
+              <th class="num">Latest</th>
+              <th class="num">Diff vs Base</th>
+            </tr>
+          </thead>
+          <tbody class="latest-tbody"></tbody>
+        </table>
+      </div>
+      <div class="chart-toolbar">
+        <div class="seg-group" role="group" aria-label="X-axis mode">
+          <button type="button" class="seg-btn x-step-btn ${xMode === "step" ? "active" : ""}">Step</button>
+          <button type="button" class="seg-btn x-rel-btn ${xMode === "rel" ? "active" : ""}">Rel. Time</button>
+        </div>
+        <div class="zoom-controls">
+          <button type="button" class="zoom-btn zoom-toggle-btn ${zoomOn ? "active" : ""}" title="Toggle X/Y touch zoom sliders">Zoom</button>
+          <button type="button" class="zoom-btn zoom-x-in-btn" title="Zoom X in (auto-fits Y)">X+</button>
+          <button type="button" class="zoom-btn zoom-y-in-btn" title="Zoom Y in">Y+</button>
+          <button type="button" class="zoom-btn zoom-reset-btn" title="Reset zoom">1:1</button>
+        </div>
+      </div>
+      <div class="chart-container ${zoomOn ? "zoom-active" : ""}"></div>
+      <div class="card-footer">
+        <button type="button" class="btn add-compare-btn">Compare${addedCount > 0 ? ` (${addedCount})` : ""}</button>
+        <button type="button" class="btn reset-tag-btn" ${addedCount === 0 ? "disabled" : ""}>Reset</button>
+      </div>
+    `;
+
+    card.querySelector(".tag-title").textContent = tag;
+
+    card.querySelector(".pin-btn").addEventListener("click", () => {
+      if (state.pinned.has(tag)) {
+        state.pinned.delete(tag);
+      } else {
+        state.pinned.add(tag);
+        state.expandedGroups.add("__pinned__");
+      }
+      saveState();
+      renderCardList();
+    });
+
+    card.querySelector(".expand-btn").addEventListener("click", () => {
+      openDetailModal(tag);
+    });
+
+    card.querySelector(".x-step-btn").addEventListener("click", () => {
+      state.cardXMode.set(tag, "step");
+      state.cardXZoom.delete(cardKey);
+      state.cardYZoom.delete(cardKey);
+      card.querySelector(".x-step-btn").classList.add("active");
+      card.querySelector(".x-rel-btn").classList.remove("active");
+      renderAllCardsForTag(tag);
+    });
+
+    card.querySelector(".x-rel-btn").addEventListener("click", () => {
+      state.cardXMode.set(tag, "rel");
+      state.cardXZoom.delete(cardKey);
+      state.cardYZoom.delete(cardKey);
+      card.querySelector(".x-rel-btn").classList.add("active");
+      card.querySelector(".x-step-btn").classList.remove("active");
+      renderAllCardsForTag(tag);
+    });
+
+    card.querySelector(".zoom-toggle-btn").addEventListener("click", () => {
+      if (state.cardZoomActive.has(cardKey)) {
+        state.cardZoomActive.delete(cardKey);
+      } else {
+        state.cardZoomActive.add(cardKey);
+        if (!state.cardXZoom.has(cardKey)) state.cardXZoom.set(cardKey, { start: 0, end: 100 });
+        if (!state.cardYZoom.has(cardKey)) state.cardYZoom.set(cardKey, { start: 0, end: 100 });
+      }
+      syncCardZoomUI(card, cardKey);
+      renderTagCardContent(cardKey, tag);
+    });
+
+    // Zoom X in (anchored to latest right edge) and auto-fit Y to that X window
+    card.querySelector(".zoom-x-in-btn").addEventListener("click", () => {
+      state.cardZoomActive.add(cardKey);
+      const w = state.cardXZoom.get(cardKey) || { start: 0, end: 100 };
+      const nextSpan = Math.max(4, (w.end - w.start) * 0.6);
+      const nextStart = Math.max(0, w.end - nextSpan);
+      state.cardXZoom.set(cardKey, { start: nextStart, end: w.end });
+      // Reset Y slider so Y auto-rescales cleanly to the new X window
+      state.cardYZoom.set(cardKey, { start: 0, end: 100 });
+      syncCardZoomUI(card, cardKey);
+      renderTagCardContent(cardKey, tag);
+    });
+
+    // Zoom Y in (centered around current Y range)
+    card.querySelector(".zoom-y-in-btn").addEventListener("click", () => {
+      state.cardZoomActive.add(cardKey);
+      if (!state.cardXZoom.has(cardKey)) state.cardXZoom.set(cardKey, { start: 0, end: 100 });
+      const wy = state.cardYZoom.get(cardKey) || { start: 0, end: 100 };
+      const mid = (wy.start + wy.end) / 2;
+      const half = Math.max(3, ((wy.end - wy.start) * 0.6) / 2);
+      state.cardYZoom.set(cardKey, {
+        start: Math.max(0, mid - half),
+        end: Math.min(100, mid + half)
+      });
+      syncCardZoomUI(card, cardKey);
+      renderTagCardContent(cardKey, tag);
+    });
+
+    card.querySelector(".zoom-reset-btn").addEventListener("click", () => {
+      state.cardXZoom.delete(cardKey);
+      state.cardYZoom.delete(cardKey);
+      state.cardZoomActive.delete(cardKey);
+      syncCardZoomUI(card, cardKey);
+      renderTagCardContent(cardKey, tag);
+    });
+
+    card.querySelector(".add-compare-btn").addEventListener("click", () => {
+      openRunSheet("compare", tag);
+    });
+
+    card.querySelector(".reset-tag-btn").addEventListener("click", () => {
+      delete state.A[tag];
+      saveState();
+      renderAllCardsForTag(tag);
+    });
+
+    return card;
+  }
+
+  function syncCardZoomUI(card, cardKey) {
+    const active = state.cardZoomActive.has(cardKey);
+    const btn = card.querySelector(".zoom-toggle-btn");
+    const chartEl = card.querySelector(".chart-container");
+    if (btn) btn.classList.toggle("active", active);
+    if (chartEl) chartEl.classList.toggle("zoom-active", active);
+    const chart = state.charts.get(cardKey);
+    if (chart) chart.resize();
+  }
+
+  function renderCardList() {
+    cardObserver.disconnect();
+    disposeCharts();
+    state.visibleCards.clear();
+
+    const groups = buildGroupedTags();
+    const uniqueTagCount = new Set(groups.flatMap(g => g.tags)).size;
+    dom.statusSummary.textContent = `${state.runs.length} runs · ${uniqueTagCount} tags (${groups.length} groups)`;
+
+    if (state.runs.length === 0) {
+      dom.cardList.innerHTML = `<div class="empty-state">No runs with scalar events found under logdir.</div>`;
+      return;
+    }
+    if (groups.length === 0) {
+      dom.cardList.innerHTML = `<div class="empty-state">No tags match your filter.</div>`;
+      return;
+    }
+
+    const isSearching = state.searchQuery.trim().length > 0;
+    const frag = document.createDocumentFragment();
+
+    for (const group of groups) {
+      const isExpanded = isSearching || state.expandedGroups.has(group.id);
+      const section = document.createElement("div");
+      section.className = "tag-group" + (isExpanded ? " expanded" : "");
+      section.dataset.groupId = group.id;
+
+      const headerBtn = document.createElement("button");
+      headerBtn.type = "button";
+      headerBtn.className = "group-header";
+      headerBtn.setAttribute("aria-expanded", String(isExpanded));
+      headerBtn.innerHTML = `
+        <div class="group-header-left">
+          <span class="group-chevron">▶</span>
+          <span class="group-name">${escapeHtml(group.label)}</span>
+        </div>
+        <span class="group-count mono">${group.tags.length}</span>
+      `;
+
+      const body = document.createElement("div");
+      body.className = "group-body";
+
+      const mountGroupCards = () => {
+        if (body.childElementCount > 0) return;
+        const cFrag = document.createDocumentFragment();
+        group.tags.forEach((tag) => {
+          cFrag.appendChild(createTagCardElement(group.id, tag));
+        });
+        body.appendChild(cFrag);
+        const cards = body.querySelectorAll(".tag-card");
+        cards.forEach((card, idx) => {
+          cardObserver.observe(card);
+          if (idx < 6) state.visibleCards.set(card.dataset.cardKey, card.dataset.tag);
+        });
+        scheduleVisibleBatchFetch();
+      };
+
+      headerBtn.addEventListener("click", () => {
+        const nowExpanded = !section.classList.contains("expanded");
+        section.classList.toggle("expanded", nowExpanded);
+        headerBtn.setAttribute("aria-expanded", String(nowExpanded));
+        if (nowExpanded) {
+          state.expandedGroups.add(group.id);
+          mountGroupCards();
+        } else {
+          state.expandedGroups.delete(group.id);
+          for (const tag of group.tags) {
+            const ck = makeCardKey(group.id, tag);
+            state.visibleCards.delete(ck);
+            state.cardDataCache.delete(ck);
+            const chart = state.charts.get(ck);
+            if (chart) {
+              chart.dispose();
+              state.charts.delete(ck);
+            }
+          }
+          body.innerHTML = "";
+        }
+      });
+
+      section.appendChild(headerBtn);
+      section.appendChild(body);
+      frag.appendChild(section);
+
+      if (isExpanded) mountGroupCards();
+    }
+
+    dom.cardList.innerHTML = "";
+    dom.cardList.appendChild(frag);
+  }
+
+  function updateCardFooter(card, tag) {
+    const addedCount = (state.A[tag] || []).length;
+    const addBtn = card.querySelector(".add-compare-btn");
+    const resetBtn = card.querySelector(".reset-tag-btn");
+    if (addBtn) addBtn.textContent = addedCount > 0 ? `Compare (${addedCount})` : "Compare";
+    if (resetBtn) resetBtn.disabled = addedCount === 0;
+  }
+
+  function renderTagCardContent(cardKey, tag) {
+    const card = dom.cardList.querySelector(`.tag-card[data-card-key="${CSS.escape(cardKey)}"]`);
+    if (!card) return;
+    updateCardFooter(card, tag);
+
+    const runs = getDisplayedRunsForTag(tag);
+    const baseRun = state.baseRun;
+    const basePts = baseRun ? (state.seriesCache.get(seriesKey(baseRun, tag)) || []) : [];
+    const baseLatestRawVal = basePts.length > 0 ? basePts[basePts.length - 1][1] : null;
+    const baseSmoothed = basePts.length > 0 ? applyEMA(basePts, state.ema) : [];
+    const baseLatestPlottedY = baseSmoothed.length > 0 ? baseSmoothed[baseSmoothed.length - 1] : null;
+
+    // Populate latest value table
+    const tbody = card.querySelector(".latest-tbody");
+    const rowsHtml = [];
+    for (const run of runs) {
+      const pts = state.seriesCache.get(seriesKey(run, tag));
+      const color = runColor(run);
+      const isBase = run === baseRun;
+      const isGlobal = !isBase && state.globalRuns.includes(run);
+      let stepStr = "—";
+      let valStr = "—";
+      let diffStr = "—";
+
+      if (pts && pts.length > 0) {
+        const last = pts[pts.length - 1];
+        stepStr = formatStep(last[0]);
+        valStr = formatNumber(last[1]);
+        if (isBase) {
+          diffStr = "Base";
+        } else if (baseLatestRawVal !== null) {
+          const diff = last[1] - baseLatestRawVal;
+          const sign = diff > 0 ? "+" : "";
+          const absPart = `${sign}${formatNumber(diff)}`;
+          if (Math.abs(baseLatestRawVal) > 1e-12) {
+            const pct = (diff / Math.abs(baseLatestRawVal)) * 100;
+            const pctSign = pct > 0 ? "+" : "";
+            diffStr = `${absPart} (${pctSign}${pct.toFixed(1)}%)`;
+          } else {
+            diffStr = absPart;
+          }
+        }
+      } else if (!state.seriesCache.has(seriesKey(run, tag))) {
+        valStr = "...";
+      }
+
+      const safeRun = escapeHtml(run);
+      const badge = isBase
+        ? '<span class="pill">Base</span>'
+        : (isGlobal ? '<span class="pill pill-global">Global</span>' : "");
+      rowsHtml.push(`
+        <tr>
+          <td>
+            <div class="run-cell">
+              <span class="color-dot" style="background:${color}"></span>
+              <span class="run-cell-name" title="${safeRun}">${safeRun}</span>
+              ${badge}
+            </div>
+          </td>
+          <td class="num mono">${stepStr}</td>
+          <td class="num mono">${valStr}</td>
+          <td class="num mono">${diffStr}</td>
+        </tr>
+      `);
+    }
+    tbody.innerHTML = rowsHtml.join("");
+
+    const chartEl = card.querySelector(".chart-container");
+    if (!window.echarts) {
+      chartEl.innerHTML = `<div style="padding:16px;font-size:12px;color:var(--text-muted)">Failed to load ECharts from CDN.</div>`;
+      return;
+    }
+
+    let chart = state.charts.get(cardKey);
+    if (!chart) {
+      chart = echarts.init(chartEl, null, { renderer: "canvas" });
+      state.charts.set(cardKey, chart);
+      chart.on("legendselectchanged", (params) => {
+        const hidden = new Set();
+        for (const [name, selected] of Object.entries(params.selected || {})) {
+          if (!selected) hidden.add(name);
+        }
+        state.legendHidden.set(tag, hidden);
+        renderAllCardsForTag(tag);
+      });
+      chart.on("datazoom", () => {
+        if (!state.cardZoomActive.has(cardKey)) return;
+        const opt = chart.getOption();
+        if (!opt || !opt.dataZoom) return;
+        const dzX = opt.dataZoom.find(d => d.xAxisIndex === 0 || (Array.isArray(d.xAxisIndex) && d.xAxisIndex[0] === 0));
+        const dzY = opt.dataZoom.find(d => d.yAxisIndex === 0 || (Array.isArray(d.yAxisIndex) && d.yAxisIndex[0] === 0));
+
+        const prevX = state.cardXZoom.get(cardKey) || { start: 0, end: 100 };
+        const nextX = dzX ? { start: dzX.start ?? 0, end: dzX.end ?? 100 } : prevX;
+        const xChanged = Math.abs(nextX.start - prevX.start) > 0.05 || Math.abs(nextX.end - prevX.end) > 0.05;
+        state.cardXZoom.set(cardKey, nextX);
+
+        if (xChanged) {
+          // Auto-rescale Y-axis to min/max of the newly zoomed X window!
+          state.cardYZoom.set(cardKey, { start: 0, end: 100 });
+          const cached = state.cardDataCache.get(cardKey);
+          if (cached && Number.isFinite(cached.xMin) && Number.isFinite(cached.xMax)) {
+            const spanX = cached.xMax - cached.xMin;
+            const winXMin = cached.xMin + spanX * (nextX.start / 100);
+            const winXMax = cached.xMin + spanX * (nextX.end / 100);
+            const yBounds = computeYBoundsForXWindow(
+              cached.seriesList,
+              winXMin,
+              winXMax,
+              state.hideOutliers,
+              cached.baseLatestY
+            );
+            if (yBounds) {
+              chart.setOption({
+                yAxis: { min: yBounds.min, max: yBounds.max },
+                dataZoom: [
+                  { id: "dz_x_in", start: nextX.start, end: nextX.end },
+                  { id: "dz_x_sl", start: nextX.start, end: nextX.end },
+                  { id: "dz_y_sl", start: 0, end: 100 }
+                ]
+              });
+            }
+          }
+        } else if (dzY) {
+          state.cardYZoom.set(cardKey, { start: dzY.start ?? 0, end: dzY.end ?? 100 });
+        }
+      });
+    }
+
+    const dark = isDarkMode();
+    const axisColor = dark ? "#94a3b8" : "#64748b";
+    const splitColor = dark ? "rgba(148,163,184,0.16)" : "rgba(100,116,139,0.16)";
+    const hiddenSet = state.legendHidden.get(tag) || new Set();
+    const selectedMap = {};
+    const xMode = state.cardXMode.get(tag) || "step";
+    const zoomActive = state.cardZoomActive.has(cardKey);
+    const xZoom = state.cardXZoom.get(cardKey) || { start: 0, end: 100 };
+    const yZoom = state.cardYZoom.get(cardKey) || { start: 0, end: 100 };
+
+    // Determine Base Run X range if "Base Range" toggle is ON
+    let clipXMin = null;
+    let clipXMax = null;
+    if (state.baseRangeOnly && basePts.length > 0) {
+      const xIdx = xMode === "rel" ? 3 : 0;
+      const b = computeBaseRangeBounds(basePts[0][xIdx], basePts[basePts.length - 1][xIdx]);
+      clipXMin = b.min;
+      clipXMax = b.max;
+    }
+
+    const series = [];
+    const seriesListForBounds = [];
+    let globalXMin = Infinity;
+    let globalXMax = -Infinity;
+
+    for (const run of runs) {
+      const isVisible = !hiddenSet.has(run);
+      selectedMap[run] = isVisible;
+      const pts = state.seriesCache.get(seriesKey(run, tag)) || [];
+      const smoothed = applyEMA(pts, state.ema);
+      const data = [];
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        const xVal = xMode === "rel" ? p[3] : p[0];
+        if (clipXMin !== null && xVal < clipXMin) continue;
+        if (clipXMax !== null && xVal > clipXMax) continue;
+        const yVal = smoothed[i];
+        data.push([xVal, yVal, p[0], p[3]]);
+        if (isVisible) {
+          if (xVal < globalXMin) globalXMin = xVal;
+          if (xVal > globalXMax) globalXMax = xVal;
+        }
+      }
+
+      seriesListForBounds.push({ visible: isVisible, data });
+
+      const zVal = runZIndex(run);
+      const lineWidth = run === baseRun ? 2.5 : (state.globalRuns.includes(run) ? 2.1 : 1.7);
+
+      series.push({
+        name: run,
+        type: "line",
+        z: zVal,
+        showSymbol: data.length === 1,
+        symbolSize: 5,
+        smooth: false,
+        lineStyle: { width: lineWidth, color: runColor(run) },
+        itemStyle: { color: runColor(run) },
+        emphasis: { focus: "none" },
+        data
+      });
+    }
+
+    const effXMin = clipXMin !== null ? clipXMin : (Number.isFinite(globalXMin) ? globalXMin : null);
+    const effXMax = clipXMax !== null ? clipXMax : (Number.isFinite(globalXMax) ? globalXMax : null);
+
+    state.cardDataCache.set(cardKey, {
+      xMin: effXMin,
+      xMax: effXMax,
+      seriesList: seriesListForBounds,
+      baseLatestY: baseLatestPlottedY
+    });
+
+    // Compute Y bounds for the currently visible X window (works both zoomed & unzoomed!)
+    let winXMin = effXMin;
+    let winXMax = effXMax;
+    if (zoomActive && effXMin !== null && effXMax !== null && effXMax > effXMin) {
+      const spanX = effXMax - effXMin;
+      winXMin = effXMin + spanX * (xZoom.start / 100);
+      winXMax = effXMin + spanX * (xZoom.end / 100);
+    }
+
+    const yBounds = computeYBoundsForXWindow(
+      seriesListForBounds,
+      winXMin,
+      winXMax,
+      state.hideOutliers,
+      baseLatestPlottedY
+    );
+
+    const dataZoom = zoomActive
+      ? [
+          {
+            id: "dz_x_in",
+            type: "inside",
+            xAxisIndex: 0,
+            start: xZoom.start,
+            end: xZoom.end,
+            filterMode: "none"
+          },
+          {
+            id: "dz_x_sl",
+            type: "slider",
+            xAxisIndex: 0,
+            start: xZoom.start,
+            end: xZoom.end,
+            height: 22,
+            bottom: 4,
+            borderColor: splitColor,
+            handleSize: "120%",
+            textStyle: { color: axisColor, fontSize: 10 }
+          },
+          {
+            id: "dz_y_sl",
+            type: "slider",
+            yAxisIndex: 0,
+            start: yZoom.start,
+            end: yZoom.end,
+            width: 20,
+            right: 4,
+            top: 30,
+            bottom: 50,
+            borderColor: splitColor,
+            handleSize: "120%",
+            showDetail: false,
+            filterMode: "none"
+          }
+        ]
+      : [];
+
+    chart.setOption(
+      {
+        animation: false,
+        grid: {
+          left: 50,
+          right: zoomActive ? 32 : 12,
+          top: 28,
+          bottom: zoomActive ? 48 : 24
+        },
+        tooltip: {
+          trigger: "axis",
+          confine: true,
+          backgroundColor: dark ? "#1e293b" : "#ffffff",
+          borderColor: dark ? "#334155" : "#cbd5e1",
+          textStyle: { color: dark ? "#f1f5f9" : "#0f172a", fontSize: 12, fontFamily: "monospace" },
+          formatter: (params) => {
+            if (!Array.isArray(params) || params.length === 0) return "";
+            const headerVal = params[0].value[0];
+            const header =
+              xMode === "rel"
+                ? `Rel. Time: ${formatDuration(headerVal)}`
+                : `Step: ${formatStep(headerVal)}`;
+            const lines = [header];
+            for (const p of params) {
+              const extra = xMode === "rel" ? ` (step ${formatStep(p.value[2])})` : "";
+              lines.push(
+                `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${p.color};margin-right:6px;"></span>${escapeHtml(p.seriesName)}: ${formatNumber(p.value[1])}${extra}`
+              );
+            }
+            return lines.join("<br>");
+          }
+        },
+        legend: {
+          type: "scroll",
+          top: 0,
+          left: 6,
+          right: 6,
+          itemWidth: 12,
+          itemHeight: 8,
+          textStyle: { color: axisColor, fontSize: 11 },
+          selected: selectedMap
+        },
+        dataZoom,
+        xAxis: {
+          type: "value",
+          scale: true,
+          min: clipXMin !== null ? clipXMin : undefined,
+          max: clipXMax !== null ? clipXMax : undefined,
+          axisLabel: {
+            color: axisColor,
+            fontSize: 10,
+            fontFamily: "monospace",
+            formatter: xMode === "rel" ? (v) => formatDuration(v) : undefined
+          },
+          axisLine: { lineStyle: { color: splitColor } },
+          splitLine: { show: false }
+        },
+        yAxis: {
+          type: "value",
+          scale: true,
+          min: yBounds ? yBounds.min : undefined,
+          max: yBounds ? yBounds.max : undefined,
+          axisLabel: {
+            color: axisColor,
+            fontSize: 10,
+            fontFamily: "monospace",
+            formatter: (v) => formatNumber(v)
+          },
+          splitLine: { lineStyle: { color: splitColor } }
+        },
+        series
+      },
+      { notMerge: true }
+    );
+  }
+
+  // Shared Run Selection Bottom Sheet (Base = single radio, Global / Compare = multi checkbox)
+  function openRunSheet(mode, targetTag = null) {
+    state.sheetMode = mode;
+    state.sheetTargetTag = targetTag;
+    dom.runSheetSearch.value = "";
+
+    if (mode === "base") {
+      dom.runSheetTitle.textContent = "Select Base Run (Single)";
+      dom.runSheetHint.textContent = "Always displayed on top; used for diffs, outlier protection, and Base Range";
+      state.sheetDraftBase = state.baseRun;
+      dom.newRunBanner.classList.remove("visible");
+    } else if (mode === "global") {
+      dom.runSheetTitle.textContent = "Select Global Runs (Multi)";
+      dom.runSheetHint.textContent = "Displayed across all tags alongside the Base Run";
+      state.sheetDraftSet = new Set(state.globalRuns);
+    } else {
+      dom.runSheetTitle.textContent = `Compare Runs: ${targetTag}`;
+      dom.runSheetHint.textContent = "Added only to this tag";
+      state.sheetDraftSet = new Set(state.A[targetTag] || []);
+    }
+
+    renderRunSheetList();
+    dom.runSheetBackdrop.classList.add("open");
+  }
+
+  function closeRunSheet() {
+    dom.runSheetBackdrop.classList.remove("open");
+    state.sheetMode = null;
+    state.sheetTargetTag = null;
+  }
+
+  function renderRunSheetList() {
+    const q = dom.runSheetSearch.value.trim().toLowerCase();
+    const isBaseMode = state.sheetMode === "base";
+    const filtered = state.runs.filter(r => !q || r.run.toLowerCase().includes(q));
+
+    dom.runSheetCount.textContent = isBaseMode
+      ? (state.sheetDraftBase ? "1 selected" : "0 selected")
+      : `${state.sheetDraftSet.size} selected`;
+    dom.runSheetConfirm.disabled = isBaseMode && !state.sheetDraftBase;
+
+    if (filtered.length === 0) {
+      dom.runSheetList.innerHTML = `<div class="empty-state" style="border:none;">No matching runs.</div>`;
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const r of filtered) {
+      const label = document.createElement("label");
+      label.className = "run-option";
+
+      const input = document.createElement("input");
+      if (isBaseMode) {
+        input.type = "radio";
+        input.name = "baseRunRadio";
+        input.checked = state.sheetDraftBase === r.run;
+        input.addEventListener("change", () => {
+          state.sheetDraftBase = r.run;
+          renderRunSheetList();
+        });
+      } else {
+        input.type = "checkbox";
+        input.checked = state.sheetDraftSet.has(r.run);
+        input.addEventListener("change", () => {
+          if (input.checked) state.sheetDraftSet.add(r.run);
+          else state.sheetDraftSet.delete(r.run);
+          renderRunSheetList();
+        });
+      }
+
+      const isCurrentBase = !isBaseMode && r.run === state.baseRun;
+      const isCurrentGlobal = state.sheetMode === "compare" && state.globalRuns.includes(r.run);
+      const badge = isCurrentBase
+        ? '<span class="pill">Base</span>'
+        : (isCurrentGlobal ? '<span class="pill pill-global">Global</span>' : "");
+
+      const info = document.createElement("div");
+      info.className = "run-option-info";
+      info.innerHTML = `
+        <div class="run-option-top">
+          <span class="color-dot" style="background:${runColor(r.run)}"></span>
+          <span class="run-option-name">${escapeHtml(r.run)}</span>
+          ${badge}
+        </div>
+        <div class="run-option-meta mono">
+          <span>Updated: ${formatTime(r.last_wall_time)}</span>
+          <span>Step: ${formatStep(r.max_step)}</span>
+          <span>Tags: ${r.tags.length}</span>
+        </div>
+      `;
+
+      label.appendChild(input);
+      label.appendChild(info);
+      frag.appendChild(label);
+    }
+
+    dom.runSheetList.innerHTML = "";
+    dom.runSheetList.appendChild(frag);
+  }
+
+  function applyRunSheet() {
+    if (state.sheetMode === "base") {
+      if (!state.sheetDraftBase) return;
+      state.baseRun = state.sheetDraftBase;
+      saveState();
+      updateGlobalBar();
+      closeRunSheet();
+      scheduleVisibleBatchFetch();
+    } else if (state.sheetMode === "global") {
+      state.globalRuns = state.runs.map(r => r.run).filter(name => state.sheetDraftSet.has(name));
+      saveState();
+      updateGlobalBar();
+      closeRunSheet();
+      scheduleVisibleBatchFetch();
+    } else if (state.sheetMode === "compare" && state.sheetTargetTag) {
+      const tag = state.sheetTargetTag;
+      const nextA = state.runs.map(r => r.run).filter(name => state.sheetDraftSet.has(name));
+      if (nextA.length > 0) state.A[tag] = nextA;
+      else delete state.A[tag];
+      saveState();
+      closeRunSheet();
+      scheduleVisibleBatchFetch();
+    }
+  }
+
+  // Global Reset Confirmation Sheet
+  function openResetSheet() {
+    const latest = state.runs.length > 0 ? state.runs[0].run : "none";
+    dom.resetConfirmBody.innerHTML = `
+      Reset Base Run to the latest run (<strong class="mono">${escapeHtml(latest)}</strong>), clear Global Runs, and clear all per-tag comparisons?
+    `;
+    dom.resetSheetBackdrop.classList.add("open");
+  }
+
+  function closeResetSheet() {
+    dom.resetSheetBackdrop.classList.remove("open");
+  }
+
+  function executeGlobalReset() {
+    state.baseRun = state.runs.length > 0 ? state.runs[0].run : null;
+    state.globalRuns = [];
+    state.A = {};
+    state.legendHidden.clear();
+    dom.newRunBanner.classList.remove("visible");
+    saveState();
+    updateGlobalBar();
+    closeResetSheet();
+    scheduleVisibleBatchFetch();
+  }
+
+  // Fullscreen Detail Modal (with X + Y zoom sliders & X-zoom auto Y-rescale)
+  function openDetailModal(tag) {
+    state.detailTag = tag;
+    state.detailXZoom = { start: 0, end: 100 };
+    state.detailYZoom = { start: 0, end: 100 };
+    dom.detailTitle.textContent = tag;
+    dom.detailXAxis.value = state.cardXMode.get(tag) || "step";
+    dom.detailYScale.value = "auto";
+    dom.detailYMin.style.display = "none";
+    dom.detailYMax.style.display = "none";
+    dom.detailYMin.value = "";
+    dom.detailYMax.value = "";
+    dom.detailStepMin.value = "";
+    dom.detailStepMax.value = "";
+    dom.detailShowRaw.checked = false;
+    dom.detailModal.classList.add("open");
+
+    if (window.echarts) {
+      if (state.detailChart) state.detailChart.dispose();
+      state.detailChart = echarts.init(dom.detailChart, null, { renderer: "canvas" });
+      state.detailChart.on("datazoom", () => {
+        if (!state.detailChart) return;
+        const opt = state.detailChart.getOption();
+        if (!opt || !opt.dataZoom) return;
+        const dzX = opt.dataZoom.find(d => d.xAxisIndex === 0 || (Array.isArray(d.xAxisIndex) && d.xAxisIndex[0] === 0));
+        const dzY = opt.dataZoom.find(d => d.yAxisIndex === 0 || (Array.isArray(d.yAxisIndex) && d.yAxisIndex[0] === 0));
+        const nextX = dzX ? { start: dzX.start ?? 0, end: dzX.end ?? 100 } : state.detailXZoom;
+        const xChanged =
+          Math.abs(nextX.start - state.detailXZoom.start) > 0.05 ||
+          Math.abs(nextX.end - state.detailXZoom.end) > 0.05;
+        state.detailXZoom = nextX;
+
+        if (xChanged && dom.detailYScale.value === "auto" && state.detailDataCache) {
+          state.detailYZoom = { start: 0, end: 100 };
+          const c = state.detailDataCache;
+          if (Number.isFinite(c.xMin) && Number.isFinite(c.xMax)) {
+            const spanX = c.xMax - c.xMin;
+            const winXMin = c.xMin + spanX * (nextX.start / 100);
+            const winXMax = c.xMin + spanX * (nextX.end / 100);
+            const yBounds = computeYBoundsForXWindow(
+              c.seriesList,
+              winXMin,
+              winXMax,
+              state.hideOutliers,
+              c.baseLatestY
+            );
+            if (yBounds) {
+              state.detailChart.setOption({
+                yAxis: { min: yBounds.min, max: yBounds.max },
+                dataZoom: [
+                  { id: "det_x_in", start: nextX.start, end: nextX.end },
+                  { id: "det_x_sl", start: nextX.start, end: nextX.end },
+                  { id: "det_y_sl", start: 0, end: 100 }
+                ]
+              });
+            }
+          }
+        } else if (dzY) {
+          state.detailYZoom = { start: dzY.start ?? 0, end: dzY.end ?? 100 };
+        }
+      });
+    }
+    scheduleVisibleBatchFetch();
+  }
+
+  function closeDetailModal() {
+    dom.detailModal.classList.remove("open");
+    state.detailTag = null;
+    state.detailDataCache = null;
+    if (state.detailChart) {
+      state.detailChart.dispose();
+      state.detailChart = null;
+    }
+  }
+
+  function renderDetailChart() {
+    if (!state.detailTag || !state.detailChart) return;
+    const tag = state.detailTag;
+    const runs = getDisplayedRunsForTag(tag);
+    const baseRun = state.baseRun;
+    const xMode = dom.detailXAxis.value;
+    const yMode = dom.detailYScale.value;
+    const yMin = dom.detailYMin.value !== "" ? parseFloat(dom.detailYMin.value) : null;
+    const yMax = dom.detailYMax.value !== "" ? parseFloat(dom.detailYMax.value) : null;
+    const stepMin = dom.detailStepMin.value !== "" ? parseFloat(dom.detailStepMin.value) : null;
+    const stepMax = dom.detailStepMax.value !== "" ? parseFloat(dom.detailStepMax.value) : null;
+    const showRaw = dom.detailShowRaw.checked && state.ema > 0;
+
+    const dark = isDarkMode();
+    const axisColor = dark ? "#94a3b8" : "#64748b";
+    const splitColor = dark ? "rgba(148,163,184,0.16)" : "rgba(100,116,139,0.16)";
+
+    const basePts = baseRun ? (state.seriesCache.get(seriesKey(baseRun, tag)) || []) : [];
+    const mapX = (p) => {
+      if (xMode === "wall") return p[2] * 1000;
+      if (xMode === "rel") return p[3];
+      return p[0];
+    };
+
+    let clipXMin = null;
+    let clipXMax = null;
+    if (state.baseRangeOnly && basePts.length > 0) {
+      const b = computeBaseRangeBounds(mapX(basePts[0]), mapX(basePts[basePts.length - 1]));
+      clipXMin = b.min;
+      clipXMax = b.max;
+    }
+
+    const series = [];
+    const seriesListForBounds = [];
+    let baseLatestY = null;
+    let globalXMin = Infinity;
+    let globalXMax = -Infinity;
+
+    for (const run of runs) {
+      const allPts = state.seriesCache.get(seriesKey(run, tag)) || [];
+      const filtered = allPts.filter(p => {
+        if (stepMin !== null && p[0] < stepMin) return false;
+        if (stepMax !== null && p[0] > stepMax) return false;
+        if (yMode === "log" && p[1] <= 0) return false;
+        const xVal = mapX(p);
+        if (clipXMin !== null && xVal < clipXMin) return false;
+        if (clipXMax !== null && xVal > clipXMax) return false;
+        return true;
+      });
+      const smoothed = applyEMA(filtered, state.ema);
+      const color = runColor(run);
+      const zVal = runZIndex(run);
+      const isBase = run === baseRun;
+
+      const data = filtered.map((p, idx) => {
+        const xv = mapX(p);
+        if (xv < globalXMin) globalXMin = xv;
+        if (xv > globalXMax) globalXMax = xv;
+        return [xv, smoothed[idx]];
+      });
+      if (isBase && smoothed.length > 0) baseLatestY = smoothed[smoothed.length - 1];
+      seriesListForBounds.push({ visible: true, data });
+
+      if (showRaw) {
+        series.push({
+          name: `${run} (raw)`,
+          type: "line",
+          z: isBase ? 5 : 1,
+          showSymbol: false,
+          silent: true,
+          lineStyle: { width: 1, opacity: 0.28, color },
+          itemStyle: { color },
+          data: filtered.map(p => [mapX(p), p[1]])
+        });
+      }
+
+      series.push({
+        name: run,
+        type: "line",
+        z: zVal,
+        showSymbol: filtered.length === 1,
+        symbolSize: 6,
+        lineStyle: { width: isBase ? 2.6 : (state.globalRuns.includes(run) ? 2.2 : 1.8), color },
+        itemStyle: { color },
+        data
+      });
+    }
+
+    const effXMin = clipXMin !== null ? clipXMin : (Number.isFinite(globalXMin) ? globalXMin : null);
+    const effXMax = clipXMax !== null ? clipXMax : (Number.isFinite(globalXMax) ? globalXMax : null);
+
+    state.detailDataCache = {
+      xMin: effXMin,
+      xMax: effXMax,
+      seriesList: seriesListForBounds,
+      baseLatestY
+    };
+
+    const yBounds =
+      yMode === "auto"
+        ? computeYBoundsForXWindow(
+            seriesListForBounds,
+            effXMin,
+            effXMax,
+            state.hideOutliers,
+            baseLatestY
+          )
+        : null;
+
+    state.detailChart.setOption(
+      {
+        animation: false,
+        grid: { left: 56, right: 38, top: 36, bottom: 60 },
+        tooltip: {
+          trigger: "axis",
+          confine: true,
+          backgroundColor: dark ? "#1e293b" : "#ffffff",
+          borderColor: dark ? "#334155" : "#cbd5e1",
+          textStyle: { color: dark ? "#f1f5f9" : "#0f172a", fontSize: 12, fontFamily: "monospace" }
+        },
+        legend: {
+          type: "scroll",
+          top: 2,
+          textStyle: { color: axisColor, fontSize: 11 },
+          data: runs
+        },
+        dataZoom: [
+          {
+            id: "det_x_in",
+            type: "inside",
+            xAxisIndex: 0,
+            start: state.detailXZoom.start,
+            end: state.detailXZoom.end,
+            filterMode: "none"
+          },
+          {
+            id: "det_x_sl",
+            type: "slider",
+            xAxisIndex: 0,
+            start: state.detailXZoom.start,
+            end: state.detailXZoom.end,
+            height: 26,
+            bottom: 8,
+            handleSize: "120%"
+          },
+          {
+            id: "det_y_sl",
+            type: "slider",
+            yAxisIndex: 0,
+            start: state.detailYZoom.start,
+            end: state.detailYZoom.end,
+            width: 24,
+            right: 6,
+            top: 36,
+            bottom: 60,
+            handleSize: "120%",
+            showDetail: false,
+            filterMode: "none"
+          }
+        ],
+        xAxis: {
+          type: xMode === "wall" ? "time" : "value",
+          scale: true,
+          min: clipXMin !== null ? clipXMin : undefined,
+          max: clipXMax !== null ? clipXMax : undefined,
+          axisLabel: {
+            color: axisColor,
+            fontSize: 11,
+            fontFamily: "monospace",
+            formatter: xMode === "rel" ? (v) => formatDuration(v) : undefined
+          },
+          axisLine: { lineStyle: { color: splitColor } },
+          splitLine: { lineStyle: { color: splitColor } }
+        },
+        yAxis: {
+          type: yMode === "log" ? "log" : "value",
+          scale: yMode !== "linear",
+          min:
+            yMode === "manual" && Number.isFinite(yMin)
+              ? yMin
+              : (yBounds ? yBounds.min : undefined),
+          max:
+            yMode === "manual" && Number.isFinite(yMax)
+              ? yMax
+              : (yBounds ? yBounds.max : undefined),
+          axisLabel: {
+            color: axisColor,
+            fontSize: 11,
+            fontFamily: "monospace",
+            formatter: (v) => formatNumber(v)
+          },
+          splitLine: { lineStyle: { color: splitColor } }
+        },
+        series
+      },
+      { notMerge: true }
+    );
+  }
+
+  // Initial load & 15s polling
+  async function loadMetadata(isInitial = false) {
+    const [runsRes, tagsRes] = await Promise.all([
+      fetch("/api/runs"),
+      fetch("/api/tags")
+    ]);
+    if (!runsRes.ok || !tagsRes.ok) throw new Error("Metadata fetch failed");
+
+    const runs = await runsRes.json();
+    const tagsPayload = await tagsRes.json();
+    const tags = tagsPayload.tags || [];
+
+    const newlyDetected = [];
+    for (const r of runs) {
+      if (!isInitial && !state.knownRuns.has(r.run)) {
+        newlyDetected.push(r.run);
+      }
+      state.knownRuns.add(r.run);
+    }
+
+    const prevTagList = state.tags.map(t => t.tag).join("\0");
+    state.runs = runs;
+    state.runMap = new Map(runs.map(r => [r.run, r]));
+    state.tags = tags;
+
+    const now = new Date();
+    dom.lastUpdated.textContent = now.toTimeString().slice(0, 8);
+
+    if (isInitial) {
+      loadPersistedState();
+      saveState();
+      updateGlobalBar();
+      renderCardList();
+      return;
+    }
+
+    if (newlyDetected.length > 0) {
+      dom.newRunBannerText.textContent =
+        newlyDetected.length === 1
+          ? `New run detected: ${newlyDetected[0]}`
+          : `${newlyDetected.length} new runs detected: ${newlyDetected[0]}, ...`;
+      dom.newRunBanner.classList.add("visible");
+    }
+
+    const nextTagList = state.tags.map(t => t.tag).join("\0");
+    if (prevTagList !== nextTagList) {
+      renderCardList();
+      return;
+    }
+
+    const incReqs = [];
+    const seen = new Set();
+    const activeTags = new Set(state.visibleCards.values());
+    if (state.detailTag) activeTags.add(state.detailTag);
+
+    for (const tag of activeTags) {
+      for (const run of getDisplayedRunsForTag(tag)) {
+        const key = seriesKey(run, tag);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const existing = state.seriesCache.get(key);
+        const afterStep = existing && existing.length > 0 ? existing[existing.length - 1][0] : null;
+        incReqs.push({ run, tag, after_step: afterStep });
+      }
+    }
+
+    if (incReqs.length === 0) return;
+
+    const res = await fetch("/api/series", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requests: incReqs, max_points: MAX_POINTS })
+    });
+    if (!res.ok) return;
+    const items = await res.json();
+    const changedTags = new Set();
+
+    for (const item of items) {
+      if (!item.points || item.points.length === 0) continue;
+      const key = seriesKey(item.run, item.tag);
+      const prev = state.seriesCache.get(key);
+      if (prev && prev.length > 0) {
+        const lastStep = prev[prev.length - 1][0];
+        let appended = false;
+        for (const pt of item.points) {
+          if (pt[0] > lastStep) {
+            prev.push(pt);
+            appended = true;
+          }
+        }
+        if (appended) changedTags.add(item.tag);
+      } else {
+        state.seriesCache.set(key, item.points);
+        changedTags.add(item.tag);
+      }
+    }
+
+    for (const tag of changedTags) renderAllCardsForTag(tag);
+    if (state.detailTag && changedTags.has(state.detailTag)) renderDetailChart();
+  }
+
+  function startPolling() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(() => {
+      if (!state.autoRefresh || document.hidden) return;
+      loadMetadata(false).catch(err => console.warn("Poll error:", err));
+    }, POLL_INTERVAL_MS);
+  }
+
+  // Event bindings
+  dom.baseChipBtn.addEventListener("click", () => openRunSheet("base"));
+  dom.globalChipBtn.addEventListener("click", () => openRunSheet("global"));
+  dom.newRunBanner.addEventListener("click", () => openRunSheet("base"));
+  dom.globalResetBtn.addEventListener("click", openResetSheet);
+
+  dom.autoRefreshBtn.addEventListener("click", () => {
+    state.autoRefresh = !state.autoRefresh;
+    updateGlobalBar();
+    if (state.autoRefresh) loadMetadata(false).catch(() => {});
+  });
+
+  dom.hideOutliersBtn.addEventListener("click", () => {
+    state.hideOutliers = !state.hideOutliers;
+    saveState();
+    updateGlobalBar();
+    renderAllVisibleCards();
+    if (state.detailTag) renderDetailChart();
+  });
+
+  dom.baseRangeBtn.addEventListener("click", () => {
+    state.baseRangeOnly = !state.baseRangeOnly;
+    saveState();
+    updateGlobalBar();
+    renderAllVisibleCards();
+    if (state.detailTag) renderDetailChart();
+  });
+
+  dom.tagSearchInput.addEventListener("input", () => {
+    state.searchQuery = dom.tagSearchInput.value;
+    renderCardList();
+  });
+
+  dom.emaSlider.addEventListener("input", () => {
+    state.ema = sliderPosToEma(dom.emaSlider.value);
+    dom.emaValue.textContent = state.ema.toFixed(3);
+    saveState();
+    renderAllVisibleCards();
+    if (state.detailTag) renderDetailChart();
+  });
+
+  dom.expandAllBtn.addEventListener("click", () => {
+    for (const g of buildGroupedTags()) state.expandedGroups.add(g.id);
+    renderCardList();
+  });
+
+  dom.collapseAllBtn.addEventListener("click", () => {
+    state.expandedGroups.clear();
+    renderCardList();
+  });
+
+  dom.runSheetSearch.addEventListener("input", renderRunSheetList);
+  dom.runSheetCancel.addEventListener("click", closeRunSheet);
+  dom.runSheetConfirm.addEventListener("click", applyRunSheet);
+  dom.runSheetBackdrop.addEventListener("click", (e) => {
+    if (e.target === dom.runSheetBackdrop) closeRunSheet();
+  });
+
+  dom.resetSheetCancel.addEventListener("click", closeResetSheet);
+  dom.resetSheetConfirm.addEventListener("click", executeGlobalReset);
+  dom.resetSheetBackdrop.addEventListener("click", (e) => {
+    if (e.target === dom.resetSheetBackdrop) closeResetSheet();
+  });
+
+  dom.detailCloseBtn.addEventListener("click", closeDetailModal);
+  dom.detailResetZoomBtn.addEventListener("click", () => {
+    state.detailXZoom = { start: 0, end: 100 };
+    state.detailYZoom = { start: 0, end: 100 };
+    renderDetailChart();
+  });
+  dom.detailYScale.addEventListener("change", () => {
+    const manual = dom.detailYScale.value === "manual";
+    dom.detailYMin.style.display = manual ? "" : "none";
+    dom.detailYMax.style.display = manual ? "" : "none";
+    renderDetailChart();
+  });
+  for (const el of [dom.detailXAxis, dom.detailYMin, dom.detailYMax, dom.detailStepMin, dom.detailStepMax, dom.detailShowRaw]) {
+    el.addEventListener("change", renderDetailChart);
+  }
+
+  window.addEventListener("resize", () => {
+    for (const chart of state.charts.values()) chart.resize();
+    if (state.detailChart) state.detailChart.resize();
+  });
+
+  if (window.matchMedia) {
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+      renderAllVisibleCards();
+      if (state.detailTag) renderDetailChart();
+    });
+  }
+
+  // Boot
+  loadMetadata(true)
+    .then(startPolling)
+    .catch((err) => {
+      dom.statusSummary.textContent = "Load error";
+      dom.cardList.innerHTML = `<div class="empty-state">Failed to fetch data from server: ${escapeHtml(err.message)}</div>`;
+    });
+})();
+</script>
+</body>
+</html>

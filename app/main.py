@@ -1,0 +1,72 @@
+"""FastAPI application factory and HTTP endpoints."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+
+from app.models import (
+    HealthResponse,
+    RunSummary,
+    SeriesBatchRequest,
+    SeriesItemResponse,
+    TagEntry,
+    TagsResponse,
+)
+from app.store import LogStore
+
+STATIC_INDEX_PATH = Path(__file__).parent / "static" / "index.html"
+
+
+def create_app(
+    logdir: str | Path,
+    min_rescan_interval: float = 1.0,
+    cache_dir: str | Path | None = "auto",
+    workers: int = 0,
+) -> FastAPI:
+    """Create a read-only FastAPI application bound to `logdir`."""
+    store = LogStore(
+        logdir=logdir,
+        min_rescan_interval=min_rescan_interval,
+        cache_dir=cache_dir,
+        workers=workers,
+    )
+
+    app = FastAPI(
+        title="TensorBoard Mobile Viewer",
+        version="1.1.0",
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.state.store = store
+
+    @app.get("/", response_class=HTMLResponse)
+    def serve_index() -> HTMLResponse:
+        html = STATIC_INDEX_PATH.read_text(encoding="utf-8")
+        return HTMLResponse(
+            content=html,
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/api/health", response_model=HealthResponse)
+    def get_health() -> HealthResponse:
+        return HealthResponse(**store.get_health())
+
+    @app.get("/api/runs", response_model=list[RunSummary])
+    def get_runs() -> list[RunSummary]:
+        return [RunSummary(**r) for r in store.get_runs()]
+
+    @app.get("/api/tags", response_model=TagsResponse)
+    def get_tags() -> TagsResponse:
+        entries = [TagEntry(**t) for t in store.get_tags()]
+        return TagsResponse(tags=entries)
+
+    @app.post("/api/series", response_model=list[SeriesItemResponse])
+    def post_series(body: SeriesBatchRequest) -> list[SeriesItemResponse]:
+        reqs = [(item.run, item.tag, item.after_step) for item in body.requests]
+        items = store.get_series_batch(reqs, max_points=body.max_points)
+        return [SeriesItemResponse(**item) for item in items]
+
+    return app
