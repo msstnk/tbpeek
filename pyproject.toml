@@ -29,3 +29,9 @@ include = ["app*"]
 
 [tool.setuptools.package-data]
 app = ["static/*.html"]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+]

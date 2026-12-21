@@ -249,7 +249,7 @@ class TestTensorBoardMobileViewer(unittest.TestCase):
             html = r_idx.text
             self.assertIn('<html lang="en">', html)
             self.assertIn("echarts.min.js", html)
-            self.assertIn("Hide Outliers", html)
+            self.assertIn("Outliers", html)  # button cycles: Outliers: Off / Base / All (#11)
             self.assertIn("Base Range", html)
             self.assertIn("Global", html)
             self.assertIn("sliderPosToEma", html)
