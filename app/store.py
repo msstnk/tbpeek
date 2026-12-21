@@ -572,11 +572,48 @@ class LogStore:
     def _rebuild_dirty_tags(run_state: _RunState) -> None:
         """Resolve duplicate steps across all event files in a run and compute stitched rel_time."""
         for tag in run_state.dirty_tags:
+            per_file: list[tuple[str, dict[int, tuple[float, int, float]]]] = [
+                (fname, fstate.tag_steps[tag])
+                for fname, fstate in run_state.files.items()
+                if fstate.tag_steps.get(tag)
+            ]
+            if len(per_file) > 1:
+                # Restart detection: keep only the newest file's points
+                # when the newest file (by max wall_time) rewinds almost
+                # all the way back to the first step recorded for this
+                # tag, i.e. the run was restarted under the same name.
+                # A resume from a checkpoint also rewinds, but only by
+                # the gap since the last checkpoint, which is small
+                # relative to the recorded span; that case must fall
+                # through to the wall_time merge below so the earlier
+                # files' points are kept.
+                newest = max(
+                    per_file,
+                    key=lambda it: (
+                        max(wt for wt, _, _ in it[1].values()),
+                        it[0],
+                    ),
+                )
+                n_min = min(newest[1].keys())
+                n_max = max(newest[1].keys())
+                older = [
+                    steps for fname, steps in per_file if fname != newest[0]
+                ]
+                if older:
+                    older_min = min(min(steps.keys()) for steps in older)
+                    older_max = max(max(steps.keys()) for steps in older)
+                    span = older_max - older_min
+                    rewind = older_max - n_min
+                    # The newest file must also still be behind the older
+                    # files' end: once it passes that point it has
+                    # re-logged every step in between, so merging is safe
+                    # and steps only an older file holds stay valid.
+                    if n_max <= older_max and rewind > 0 and (
+                        span == 0 or rewind >= 0.9 * span
+                    ):
+                        per_file = [newest]
             merged: dict[int, tuple[float, str, int, float]] = {}
-            for fname, fstate in run_state.files.items():
-                f_steps = fstate.tag_steps.get(tag)
-                if not f_steps:
-                    continue
+            for fname, f_steps in per_file:
                 for step, (wt, seq_idx, val) in f_steps.items():
                     prev = merged.get(step)
                     if prev is None or (wt, fname, seq_idx) > (

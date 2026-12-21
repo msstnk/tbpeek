@@ -510,7 +510,6 @@ button, input, select {
 .chart-toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 6px;
   padding: 6px 10px 0;
   flex-wrap: wrap;
@@ -579,15 +578,12 @@ button, input, select {
   touch-action: none;
 }
 
-.card-footer {
+/* #8: compare controls now live in .chart-toolbar */
+.compare-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 12px 10px;
-}
-
-.card-footer .btn {
-  flex: 1;
+  gap: 4px;
+  margin-left: auto;
 }
 
 /* Bottom Sheet */
@@ -786,6 +782,25 @@ button, input, select {
   padding: 8px;
   touch-action: none;
 }
+
+/* #4: sticky group header (top tracks global-bar height via JS → CSS var) */
+.group-header {
+  position: sticky;
+  top: var(--global-bar-h, 0px);
+  z-index: 20;
+}
+
+/* #1: latest-table row toggle */
+.latest-tbody tr { cursor: pointer; }
+.latest-tbody tr.run-hidden { opacity: 0.35; }
+
+/* #2: legend toggle */
+.latest-table-wrap.legend-wrap-hidden { display: none; }
+
+/* #9: collapsed tag card hides everything below header */
+.tag-card.card-collapsed .latest-table-wrap,
+.tag-card.card-collapsed .chart-toolbar,
+.tag-card.card-collapsed .chart-container { display: none; }
 </style>
 </head>
 <body>
@@ -803,10 +818,11 @@ button, input, select {
       </button>
       <button id="globalResetBtn" class="btn btn-danger" type="button" title="Reset all">Reset</button>
       <button id="autoRefreshBtn" class="btn btn-toggle-on" type="button" aria-pressed="true">Auto</button>
+      <button id="reloadBtn" class="btn" type="button" title="Reload runs, tags and visible series now">Reload</button>
     </div>
     <div class="bar-row-wrap">
       <input id="tagSearchInput" class="search-input" type="search" placeholder="Search tags..." autocomplete="off">
-      <button id="hideOutliersBtn" class="btn" type="button" aria-pressed="false" title="Hide extreme Y-axis outliers while keeping base run latest value visible">Hide Outliers</button>
+      <button id="hideOutliersBtn" class="btn" type="button" title="Cycle outlier suppression: Off → Base (protect base run latest) → All (protect all runs window-latest)">Outliers: Off</button>
       <button id="baseRangeBtn" class="btn" type="button" aria-pressed="false" title="Clip X-axis and Y-scaling to the Base Run range">Base Range</button>
       <div class="ema-box" title="Log-scaled TensorBoard EMA smoothing weight (0.000 to 0.999)">
         <label for="emaSlider">EMA</label>
@@ -847,6 +863,7 @@ button, input, select {
     <div id="runSheetList" class="sheet-list"></div>
     <div class="sheet-footer">
       <button id="runSheetCancel" class="btn" type="button">Cancel</button>
+      <button id="runSheetReroll" class="btn" type="button" style="display:none">🎲 Reroll Colors</button>
       <button id="runSheetConfirm" class="btn btn-primary" type="button">Apply</button>
     </div>
   </div>
@@ -902,7 +919,7 @@ button, input, select {
       <input id="detailStepMax" class="mono" type="number" placeholder="max">
     </div>
     <label class="control-group" style="min-height:40px;cursor:pointer;">
-      <input id="detailShowRaw" type="checkbox">
+      <input id="detailShowRaw" type="checkbox" checked>
       <span>Show raw</span>
     </label>
   </div>
@@ -923,6 +940,25 @@ button, input, select {
     "#059669", "#db2777", "#0284c7", "#d97706",
     "#7c3aed", "#dc2626", "#0d9488", "#65a30d"
   ];
+
+  // 64-color RGB grid (4 levels per channel), filtered to exclude colors close to either background
+  const BIG_PALETTE = (() => {
+    const levels = [0x33, 0x77, 0xBB, 0xFF];
+    const BG_LIGHT = [244, 246, 249], BG_DARK = [15, 20, 28]; // --bg light / dark
+    const d = (r, g, b, bg) => (r-bg[0])**2 + (g-bg[1])**2 + (b-bg[2])**2;
+    const out = [];
+    for (const r of levels) for (const g of levels) for (const b of levels) {
+      if (d(r,g,b,BG_LIGHT) > 15000 && d(r,g,b,BG_DARK) > 15000)
+        out.push(`#${r.toString(16).padStart(2,"0")}${g.toString(16).padStart(2,"0")}${b.toString(16).padStart(2,"0")}`);
+    }
+    return out;
+  })();
+
+  function colorDist(a, b) {
+    const ar = parseInt(a.slice(1,3),16), ag = parseInt(a.slice(3,5),16), ab = parseInt(a.slice(5,7),16);
+    const br = parseInt(b.slice(1,3),16), bg = parseInt(b.slice(3,5),16), bb = parseInt(b.slice(5,7),16);
+    return (ar-br)**2 + (ag-bg)**2 + (ab-bb)**2;
+  }
 
   // Log-scaled slider (0..100) <-> TensorBoard EMA weight (0.000..0.999)
   // w = 1 - 10^(-3 * pos/100): pos=33 -> 0.900, pos=50 -> 0.968, pos=67 -> 0.990, pos=100 -> 0.999
@@ -949,8 +985,10 @@ button, input, select {
     A: {},                      // tag -> [run, ...] per-tag comparison runs
     pinned: new Set(),          // pinned tags (shown in Pinned group AND kept in original group)
     ema: 0,                     // 0..0.999
-    hideOutliers: false,        // sticky Y outlier suppression
+    outlierMode: 0,             // 0=Off 1=Base 2=All  (#11)
     baseRangeOnly: false,       // sticky clip to baseRun X range
+    legendExpanded: new Set(),  // tag -> legend table visible  (#2)
+    collapsedTags: new Set(),   // tag -> card body collapsed  (#9)
     searchQuery: "",            // not persisted
     autoRefresh: true,
     expandedGroups: new Set(),  // collapsed by default
@@ -963,6 +1001,7 @@ button, input, select {
     visibleCards: new Map(),    // cardKey -> tag
     charts: new Map(),          // cardKey -> echarts instance
     cardDataCache: new Map(),   // cardKey -> {xMin, xMax, seriesData, baseLatestY} for Y-rescaling
+    colorOverrides: new Map(),   // run -> hex color (set by Reroll)
     pendingFetchKeys: new Set(),
     sheetMode: null,            // "base" | "global" | "compare"
     sheetTargetTag: null,
@@ -970,6 +1009,7 @@ button, input, select {
     sheetDraftBase: null,
     detailTag: null,
     detailChart: null,
+    detailHiddenRuns: new Set(),
     detailXZoom: { start: 0, end: 100 },
     detailYZoom: { start: 0, end: 100 },
     detailDataCache: null,
@@ -983,6 +1023,7 @@ button, input, select {
     globalChipText: document.getElementById("globalChipText"),
     globalResetBtn: document.getElementById("globalResetBtn"),
     autoRefreshBtn: document.getElementById("autoRefreshBtn"),
+    reloadBtn: document.getElementById("reloadBtn"),
     tagSearchInput: document.getElementById("tagSearchInput"),
     hideOutliersBtn: document.getElementById("hideOutliersBtn"),
     baseRangeBtn: document.getElementById("baseRangeBtn"),
@@ -1002,6 +1043,7 @@ button, input, select {
     runSheetSearch: document.getElementById("runSheetSearch"),
     runSheetList: document.getElementById("runSheetList"),
     runSheetCancel: document.getElementById("runSheetCancel"),
+    runSheetReroll: document.getElementById("runSheetReroll"),
     runSheetConfirm: document.getElementById("runSheetConfirm"),
     resetSheetBackdrop: document.getElementById("resetSheetBackdrop"),
     resetConfirmBody: document.getElementById("resetConfirmBody"),
@@ -1021,13 +1063,17 @@ button, input, select {
     detailChart: document.getElementById("detailChart")
   };
 
-  function runColor(runName) {
+  function hashColor(runName) {
     let h = 2166136261;
     for (let i = 0; i < runName.length; i++) {
       h ^= runName.charCodeAt(i);
       h = Math.imul(h, 16777619);
     }
     return PALETTE[(h >>> 0) % PALETTE.length];
+  }
+
+  function runColor(runName) {
+    return state.colorOverrides.get(runName) || hashColor(runName);
   }
 
   function seriesKey(run, tag) {
@@ -1080,6 +1126,49 @@ button, input, select {
     return `${(sec / 3600).toFixed(2)}h`;
   }
 
+  // Rel time for tooltip "@" column: 4h33m / 33m / 45s
+  function formatRelHm(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "—";
+    if (sec < 90) return `${Math.round(sec)}s`;
+    const totalMin = Math.round(sec / 60);
+    if (totalMin >= 60) return `${Math.floor(totalMin / 60)}h${String(totalMin % 60).padStart(2, "0")}m`;
+    if (totalMin >= 1) return `${totalMin}m`;
+    return `${Math.round(sec)}s`;
+  }
+
+  // Axis scale whose ticks land on multiples of `base` (rel mode: 600s, or 60s
+  // when the span is under 1h). Interval is a power-of-two multiple of base,
+  // targeting at most ~8 ticks.
+  function alignedAxisScale(xMin, xMax, base) {
+    if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || xMax <= xMin || !(base > 0)) return null;
+    const span = xMax - xMin;
+    let interval = base;
+    while (span / interval > 8) interval *= 2;
+    return {
+      min: Math.floor(xMin / interval) * interval,
+      max: Math.ceil(xMax / interval) * interval,
+      interval
+    };
+  }
+
+  // Tooltip body: header + aligned table (Run | EMA | Raw | @other-axis).
+  // rows: [{name, ema, raw, atText, isBase}] pre-sorted by ema desc.
+  function buildTooltipHtml(header, rows, showEmaRaw) {
+    const head = showEmaRaw
+      ? `<tr><td></td><td style="text-align:right;padding:0 0 2px 12px;opacity:0.65;">EMA</td><td style="text-align:right;padding:0 0 2px 12px;opacity:0.65;">Raw</td><td></td></tr>`
+      : "";
+    const body = rows.map(row => {
+      const nameHtml = row.isBase ? `<strong>${escapeHtml(row.name)}</strong>` : escapeHtml(row.name);
+      const dot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${runColor(row.name)};margin-right:6px;"></span>`;
+      const vals = showEmaRaw
+        ? `<td style="text-align:right;padding-left:12px;">${formatNumber(row.ema)}</td><td style="text-align:right;padding-left:12px;">${formatNumber(row.raw)}</td>`
+        : `<td style="text-align:right;padding-left:12px;">${formatNumber(row.ema)}</td>`;
+      const at = row.atText ? `<td style="padding-left:12px;opacity:0.85;">@${row.atText}</td>` : "<td></td>";
+      return `<tr><td style="white-space:nowrap;">${dot}${nameHtml}</td>${vals}${at}</tr>`;
+    }).join("");
+    return `${header}<table style="border-collapse:collapse;margin-top:2px;">${head}${body}</table>`;
+  }
+
   // Exact TensorBoard bias-corrected EMA
   function applyEMA(points, weight) {
     if (!weight || weight <= 0 || points.length === 0) {
@@ -1095,6 +1184,56 @@ button, input, select {
       out[i] = accum > 0 ? last / accum : val;
     }
     return out;
+  }
+
+  // Nearest point value: returns pts[nearest][1] where pts[i][axisIdx] is closest to target (#6/#12)
+  function nearestPointValue(pts, target, axisIdx) {
+    if (!pts || pts.length === 0) return null;
+    let best = pts[0], bestDist = Math.abs(pts[0][axisIdx] - target);
+    for (let i = 1; i < pts.length; i++) {
+      const d = Math.abs(pts[i][axisIdx] - target);
+      if (d < bestDist) { bestDist = d; best = pts[i]; }
+    }
+    return best[1];
+  }
+
+  // Build protectedYs for computeYBoundsForXWindow (#11 mode1/2, #12 step/rel alignment)
+  // seriesListForBounds: [{visible, data:[xVal,yEma,step,rel]}], baseLastStep/Rel from raw basePts
+  function buildProtectedYs(mode, seriesListForBounds, baseLatestY, baseLastStep, baseLastRel, winXMin, winXMax) {
+    if (mode === 0) return [];
+    const ys = [];
+    if (mode === 1 && baseLatestY !== null && Number.isFinite(baseLatestY)) ys.push(baseLatestY);
+    if (mode === 2) {
+      for (const s of seriesListForBounds) {
+        if (!s.visible) continue;
+        let lastY = null;
+        for (const pt of s.data) {
+          if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) continue;
+          if (winXMin !== null && pt[0] < winXMin) continue;
+          if (winXMax !== null && pt[0] > winXMax) continue;
+          lastY = pt[1];
+        }
+        if (lastY !== null) ys.push(lastY);
+      }
+    }
+    // #12: step/rel aligned values — mode 2 only (mode 1 protects only baseLatestY)
+    if (mode === 2) {
+      if (baseLastStep !== null && Number.isFinite(baseLastStep)) {
+        for (const s of seriesListForBounds) {
+          if (!s.visible || s.data.length === 0) continue;
+          const v = nearestPointValue(s.data, baseLastStep, 2);
+          if (v !== null && Number.isFinite(v)) ys.push(v);
+        }
+      }
+      if (baseLastRel !== null && Number.isFinite(baseLastRel)) {
+        for (const s of seriesListForBounds) {
+          if (!s.visible || s.data.length === 0) continue;
+          const v = nearestPointValue(s.data, baseLastRel, 3);
+          if (v !== null && Number.isFinite(v)) ys.push(v);
+        }
+      }
+    }
+    return ys;
   }
 
   // Displayed runs for tag T = {baseRun} ∪ globalRuns ∪ A(T)
@@ -1136,8 +1275,9 @@ button, input, select {
     return 2;
   }
 
-  // Compute Y bounds for a given X window [winXMin, winXMax], honoring Hide Outliers & base latest protection
-  function computeYBoundsForXWindow(seriesList, winXMin, winXMax, hideOutliers, baseLatestY) {
+  // Compute Y bounds for a given X window [winXMin, winXMax], honoring outlierMode & protectedYs
+  // mode: 0=Off 1=Base 2=All  protectedYs: array of Y values to guarantee visible (±10% span, #11/#12)
+  function computeYBoundsForXWindow(seriesList, winXMin, winXMax, mode, protectedYs) {
     const ys = [];
     for (const s of seriesList) {
       if (!s.visible) continue;
@@ -1152,7 +1292,7 @@ button, input, select {
     }
     if (ys.length === 0) return null;
 
-    if (!hideOutliers || ys.length < 5) {
+    if (mode === 0 || ys.length < 5) {
       let lo = ys[0];
       let hi = ys[0];
       for (let i = 1; i < ys.length; i++) {
@@ -1182,19 +1322,21 @@ button, input, select {
 
     let lo = iqr > 0 ? Math.max(q05, q25 - 1.5 * iqr) : q05;
     let hi = iqr > 0 ? Math.min(q95, q75 + 1.5 * iqr) : q95;
-    if (hi <= lo) {
-      lo = q05;
-      hi = q95;
-    }
+    if (hi <= lo) { lo = q05; hi = q95; }
 
-    // Never hide the Base Run's latest value
-    if (baseLatestY !== null && Number.isFinite(baseLatestY)) {
-      if (baseLatestY < lo) lo = baseLatestY;
-      if (baseLatestY > hi) hi = baseLatestY;
+    // Protected values (mode 1: base run latest only; mode 2: every run's
+    // window-latest plus the step/rel-aligned values) count as inliers:
+    // the bounds always include the values themselves, with no extra band.
+    if (protectedYs && protectedYs.length > 0) {
+      for (const v of protectedYs) {
+        if (v === null || !Number.isFinite(v)) continue;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
     }
 
     const span = hi - lo;
-    const pad = span > 0 ? span * 0.08 : Math.max(Math.abs(hi) * 0.05, 1e-4);
+    const pad = span > 0 ? span * 0.05 : Math.max(Math.abs(hi) * 0.05, 1e-4);
     return { min: lo - pad, max: hi + pad };
   }
 
@@ -1222,15 +1364,22 @@ button, input, select {
   // Build "/" prefix groups. Pinned tags appear in Pinned group AND stay in their original group!
   function buildGroupedTags() {
     const q = state.searchQuery.trim().toLowerCase();
+    // #3: only show tags that have data in baseRun or any globalRun
+    const baseAndGlobal = new Set([state.baseRun, ...state.globalRuns].filter(Boolean));
     const filtered = state.tags
+      .filter(t => t.runs.some(r => baseAndGlobal.has(r)))
       .map(t => t.tag)
       .filter(tag => !q || tag.toLowerCase().includes(q));
 
     const groups = new Map();
+    // #10: pinnedList in state.pinned insertion order (not state.tags order)
+    const filteredSet = new Set(filtered);
     const pinnedList = [];
+    for (const pinnedTag of state.pinned) {
+      if (filteredSet.has(pinnedTag)) pinnedList.push(pinnedTag);
+    }
 
     for (const tag of filtered) {
-      if (state.pinned.has(tag)) pinnedList.push(tag);
       const gName = getTagGroupName(tag);
       if (!groups.has(gName)) groups.set(gName, []);
       groups.get(gName).push(tag);
@@ -1247,8 +1396,41 @@ button, input, select {
     return sortedGroupNames.map(name => ({
       id: name,
       label: name === "__pinned__" ? "Pinned" : (name === "other" ? "Other" : `${name}/`),
-      tags: groups.get(name).sort((a, b) => a.localeCompare(b))
+      // #10: preserve custom order for Pinned group
+      tags: name === "__pinned__" ? groups.get(name) : groups.get(name).sort((a, b) => a.localeCompare(b))
     }));
+  }
+
+  // View state (group/tag open-close, per-tag run visibility) packed into a
+  // single URL param as base64url(JSON):
+  // {g:[groupId], c:[collapsedTag], l:[legendExpandedTag], h:{tag:[hiddenRun]}, col:{run:color}}
+  function encodeViewState() {
+    const h = {};
+    for (const [tag, set] of state.legendHidden.entries()) {
+      if (set && set.size > 0) h[tag] = Array.from(set);
+    }
+    const v = {};
+    if (state.expandedGroups.size > 0) v.g = Array.from(state.expandedGroups);
+    if (state.collapsedTags.size > 0) v.c = Array.from(state.collapsedTags);
+    if (state.legendExpanded.size > 0) v.l = Array.from(state.legendExpanded);
+    if (Object.keys(h).length > 0) v.h = h;
+    if (state.colorOverrides.size > 0) v.col = Object.fromEntries(state.colorOverrides);
+    if (Object.keys(v).length === 0) return null;
+    const bytes = new TextEncoder().encode(JSON.stringify(v));
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function decodeViewState(str) {
+    try {
+      const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/"));
+      const bytes = Uint8Array.from(bin, ch => ch.charCodeAt(0));
+      const v = JSON.parse(new TextDecoder().decode(bytes));
+      return v && typeof v === "object" ? v : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   // Persistence: URL query + localStorage (excluding searchQuery)
@@ -1257,14 +1439,27 @@ button, input, select {
     for (const [tag, list] of Object.entries(state.A)) {
       if (Array.isArray(list) && list.length > 0) cleanA[tag] = list;
     }
+    const colorOverridesObj = {};
+    for (const [run, color] of state.colorOverrides.entries()) {
+      colorOverridesObj[run] = color;
+    }
     const payload = {
       baseRun: state.baseRun,
       globalRuns: state.globalRuns,
       A: cleanA,
       pinned: Array.from(state.pinned),
       ema: state.ema,
-      hideOutliers: state.hideOutliers,
-      baseRangeOnly: state.baseRangeOnly
+      outlierMode: state.outlierMode,
+      baseRangeOnly: state.baseRangeOnly,
+      colorOverrides: colorOverridesObj,
+      legendExpanded: Array.from(state.legendExpanded),
+      collapsedTags: Array.from(state.collapsedTags),
+      expandedGroups: Array.from(state.expandedGroups),
+      legendHidden: Object.fromEntries(
+        Array.from(state.legendHidden.entries())
+          .filter(([, s]) => s && s.size > 0)
+          .map(([t, s]) => [t, Array.from(s)])
+      )
     };
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
@@ -1276,8 +1471,10 @@ button, input, select {
     if (Object.keys(cleanA).length > 0) params.set("a", JSON.stringify(cleanA));
     if (state.pinned.size > 0) params.set("pin", Array.from(state.pinned).join(","));
     if (state.ema > 0) params.set("ema", state.ema.toFixed(3));
-    if (state.hideOutliers) params.set("out", "1");
+    if (state.outlierMode > 0) params.set("out", String(state.outlierMode));
     if (state.baseRangeOnly) params.set("br", "1");
+    const ui = encodeViewState();
+    if (ui) params.set("ui", ui);
     const qs = params.toString();
     const newUrl = qs ? `${location.pathname}?${qs}` : location.pathname;
     try {
@@ -1289,7 +1486,8 @@ button, input, select {
     const params = new URLSearchParams(location.search);
     const hasUrlState =
       params.has("b") || params.has("g") || params.has("a") ||
-      params.has("pin") || params.has("ema") || params.has("out") || params.has("br");
+      params.has("pin") || params.has("ema") || params.has("out") || params.has("br") ||
+      params.has("ui");
     let raw = null;
 
     if (hasUrlState) {
@@ -1301,8 +1499,18 @@ button, input, select {
       }
       if (params.has("pin")) raw.pinned = params.get("pin").split(",").filter(Boolean);
       if (params.has("ema")) raw.ema = parseFloat(params.get("ema"));
-      if (params.has("out")) raw.hideOutliers = params.get("out") === "1";
+      if (params.has("out")) raw.outlierMode = Math.min(2, Math.max(0, parseInt(params.get("out")) || 1));
       if (params.has("br")) raw.baseRangeOnly = params.get("br") === "1";
+      if (params.has("ui")) {
+        const v = decodeViewState(params.get("ui"));
+        if (v) {
+          if (Array.isArray(v.g)) raw.expandedGroups = v.g;
+          if (Array.isArray(v.c)) raw.collapsedTags = v.c;
+          if (Array.isArray(v.l)) raw.legendExpanded = v.l;
+          if (v.h && typeof v.h === "object") raw.legendHidden = v.h;
+          if (v.col && typeof v.col === "object") raw.colorOverrides = v.col;
+        }
+      }
     } else {
       try {
         const stored = localStorage.getItem(STORAGE_KEY);
@@ -1338,8 +1546,34 @@ button, input, select {
     state.pinned = new Set(raw && Array.isArray(raw.pinned) ? raw.pinned : []);
     const ema = raw && Number.isFinite(raw.ema) ? Math.min(0.999, Math.max(0, raw.ema)) : 0;
     state.ema = Math.round(ema * 1000) / 1000;
-    state.hideOutliers = Boolean(raw && raw.hideOutliers);
+    // #11: outlierMode (backward compat: old hideOutliers:true → mode 1)
+    if (raw && raw.outlierMode !== undefined) {
+      state.outlierMode = [0, 1, 2].includes(Number(raw.outlierMode)) ? Number(raw.outlierMode) : 0;
+    } else {
+      state.outlierMode = (raw && raw.hideOutliers) ? 1 : 0;
+    }
     state.baseRangeOnly = Boolean(raw && raw.baseRangeOnly);
+    state.legendExpanded = new Set(raw && Array.isArray(raw.legendExpanded) ? raw.legendExpanded : []);
+    state.collapsedTags = new Set(raw && Array.isArray(raw.collapsedTags) ? raw.collapsedTags : []);
+    const validGroups = new Set(buildGroupedTags().map(g => g.id));
+    state.expandedGroups = new Set(
+      raw && Array.isArray(raw.expandedGroups) ? raw.expandedGroups.filter(g => validGroups.has(g)) : []
+    );
+    state.legendHidden = new Map();
+    if (raw && raw.legendHidden && typeof raw.legendHidden === "object") {
+      const validTags = new Set(state.tags.map(t => t.tag));
+      for (const [tag, list] of Object.entries(raw.legendHidden)) {
+        if (!validTags.has(tag) || !Array.isArray(list)) continue;
+        const valid = list.filter(r => validRuns.has(r));
+        if (valid.length > 0) state.legendHidden.set(tag, new Set(valid));
+      }
+    }
+    state.colorOverrides = new Map();
+    if (raw && raw.colorOverrides && typeof raw.colorOverrides === "object") {
+      for (const [run, color] of Object.entries(raw.colorOverrides)) {
+        if (typeof color === "string" && color.startsWith("#")) state.colorOverrides.set(run, color);
+      }
+    }
 
     dom.emaSlider.value = String(emaToSliderPos(state.ema));
     dom.emaValue.textContent = state.ema.toFixed(3);
@@ -1360,8 +1594,8 @@ button, input, select {
     dom.autoRefreshBtn.classList.toggle("btn-toggle-on", state.autoRefresh);
     dom.autoRefreshBtn.setAttribute("aria-pressed", String(state.autoRefresh));
 
-    dom.hideOutliersBtn.classList.toggle("btn-toggle-on", state.hideOutliers);
-    dom.hideOutliersBtn.setAttribute("aria-pressed", String(state.hideOutliers));
+    dom.hideOutliersBtn.textContent = ["Outliers: Off", "Outliers: Base", "Outliers: All"][state.outlierMode] || "Outliers: Off";
+    dom.hideOutliersBtn.classList.toggle("btn-toggle-on", state.outlierMode !== 0);
 
     dom.baseRangeBtn.classList.toggle("btn-toggle-on", state.baseRangeOnly);
     dom.baseRangeBtn.setAttribute("aria-pressed", String(state.baseRangeOnly));
@@ -1468,7 +1702,10 @@ button, input, select {
   function createTagCardElement(groupId, tag) {
     const cardKey = makeCardKey(groupId, tag);
     const card = document.createElement("section");
-    card.className = "tag-card" + (state.pinned.has(tag) ? " pinned" : "");
+    const isCollapsed = state.collapsedTags.has(tag);
+    card.className = "tag-card" +
+      (state.pinned.has(tag) ? " pinned" : "") +
+      (isCollapsed ? " card-collapsed" : "");
     card.dataset.cardKey = cardKey;
     card.dataset.tag = tag;
 
@@ -1476,23 +1713,40 @@ button, input, select {
     const pinActive = state.pinned.has(tag);
     const xMode = state.cardXMode.get(tag) || "step";
     const zoomOn = state.cardZoomActive.has(cardKey);
+    const legendVisible = state.legendExpanded.has(tag);
+
+    // #10: ↑/↓ buttons only in Pinned group
+    let pinnedMoveHtml = "";
+    if (groupId === "__pinned__") {
+      const pinnedArr = Array.from(state.pinned);
+      const pIdx = pinnedArr.indexOf(tag);
+      const disUp = pIdx === 0 ? "disabled" : "";
+      const disDown = pIdx === pinnedArr.length - 1 ? "disabled" : "";
+      pinnedMoveHtml = `
+        <button type="button" class="icon-btn move-up-btn" ${disUp} aria-label="Move up" title="Move up">↑</button>
+        <button type="button" class="icon-btn move-down-btn" ${disDown} aria-label="Move down" title="Move down">↓</button>`;
+    }
 
     card.innerHTML = `
       <div class="card-header">
+        <button type="button" class="icon-btn collapse-btn" aria-label="Collapse card" title="Collapse">${isCollapsed ? "▶" : "▼"}</button>
         <div class="tag-title"></div>
         <div class="card-header-actions">
+          <button type="button" class="icon-btn legend-toggle-btn${legendVisible ? " active" : ""}" aria-label="Toggle legend" title="Toggle legend">≡</button>
+          ${pinnedMoveHtml}
           <button type="button" class="icon-btn pin-btn ${pinActive ? "active" : ""}" aria-label="Pin tag" title="Pin tag">📌</button>
           <button type="button" class="icon-btn expand-btn" aria-label="Fullscreen detail" title="Fullscreen detail">⛶</button>
         </div>
       </div>
-      <div class="latest-table-wrap">
+      <div class="latest-table-wrap${legendVisible ? "" : " legend-wrap-hidden"}">
         <table class="latest-table">
           <thead>
             <tr>
               <th>Run</th>
               <th class="num">Step</th>
               <th class="num">Latest</th>
-              <th class="num">Diff vs Base</th>
+              <th class="num">Step@Base</th>
+              <th class="num">Rel@Base</th>
             </tr>
           </thead>
           <tbody class="latest-tbody"></tbody>
@@ -1509,15 +1763,60 @@ button, input, select {
           <button type="button" class="zoom-btn zoom-y-in-btn" title="Zoom Y in">Y+</button>
           <button type="button" class="zoom-btn zoom-reset-btn" title="Reset zoom">1:1</button>
         </div>
+        <div class="compare-controls">
+          <button type="button" class="btn add-compare-btn">Compare${addedCount > 0 ? ` (${addedCount})` : ""}</button>
+          <button type="button" class="btn reset-tag-btn" ${addedCount === 0 ? "disabled" : ""}>Reset</button>
+        </div>
       </div>
       <div class="chart-container ${zoomOn ? "zoom-active" : ""}"></div>
-      <div class="card-footer">
-        <button type="button" class="btn add-compare-btn">Compare${addedCount > 0 ? ` (${addedCount})` : ""}</button>
-        <button type="button" class="btn reset-tag-btn" ${addedCount === 0 ? "disabled" : ""}>Reset</button>
-      </div>
     `;
 
     card.querySelector(".tag-title").textContent = tag;
+
+    // #9: collapse/expand toggle
+    card.querySelector(".collapse-btn").addEventListener("click", () => {
+      if (state.collapsedTags.has(tag)) {
+        state.collapsedTags.delete(tag);
+        card.classList.remove("card-collapsed");
+        card.querySelector(".collapse-btn").textContent = "▼";
+        renderTagCardContent(cardKey, tag);
+        const ch = state.charts.get(cardKey);
+        if (ch) ch.resize();
+      } else {
+        state.collapsedTags.add(tag);
+        card.classList.add("card-collapsed");
+        card.querySelector(".collapse-btn").textContent = "▶";
+      }
+      saveState();
+    });
+
+    // #2: legend table toggle
+    card.querySelector(".legend-toggle-btn").addEventListener("click", () => {
+      const wrap = card.querySelector(".latest-table-wrap");
+      const btn = card.querySelector(".legend-toggle-btn");
+      if (state.legendExpanded.has(tag)) {
+        state.legendExpanded.delete(tag);
+        wrap.classList.add("legend-wrap-hidden");
+        btn.classList.remove("active");
+      } else {
+        state.legendExpanded.add(tag);
+        wrap.classList.remove("legend-wrap-hidden");
+        btn.classList.add("active");
+      }
+      saveState();
+    });
+
+    // #1: row click to toggle run visibility (event delegation on tbody)
+    card.querySelector(".latest-tbody").addEventListener("click", (e) => {
+      const tr = e.target.closest("tr");
+      if (!tr || !tr.dataset.run) return;
+      const hidden = state.legendHidden.get(tag) || new Set();
+      if (hidden.has(tr.dataset.run)) hidden.delete(tr.dataset.run);
+      else hidden.add(tr.dataset.run);
+      state.legendHidden.set(tag, hidden);
+      saveState();
+      renderAllCardsForTag(tag);
+    });
 
     card.querySelector(".pin-btn").addEventListener("click", () => {
       if (state.pinned.has(tag)) {
@@ -1530,9 +1829,7 @@ button, input, select {
       renderCardList();
     });
 
-    card.querySelector(".expand-btn").addEventListener("click", () => {
-      openDetailModal(tag);
-    });
+    card.querySelector(".expand-btn").addEventListener("click", () => openDetailModal(tag));
 
     card.querySelector(".x-step-btn").addEventListener("click", () => {
       state.cardXMode.set(tag, "step");
@@ -1569,9 +1866,7 @@ button, input, select {
       state.cardZoomActive.add(cardKey);
       const w = state.cardXZoom.get(cardKey) || { start: 0, end: 100 };
       const nextSpan = Math.max(4, (w.end - w.start) * 0.6);
-      const nextStart = Math.max(0, w.end - nextSpan);
-      state.cardXZoom.set(cardKey, { start: nextStart, end: w.end });
-      // Reset Y slider so Y auto-rescales cleanly to the new X window
+      state.cardXZoom.set(cardKey, { start: Math.max(0, w.end - nextSpan), end: w.end });
       state.cardYZoom.set(cardKey, { start: 0, end: 100 });
       syncCardZoomUI(card, cardKey);
       renderTagCardContent(cardKey, tag);
@@ -1600,15 +1895,35 @@ button, input, select {
       renderTagCardContent(cardKey, tag);
     });
 
-    card.querySelector(".add-compare-btn").addEventListener("click", () => {
-      openRunSheet("compare", tag);
-    });
+    card.querySelector(".add-compare-btn").addEventListener("click", () => openRunSheet("compare", tag));
 
     card.querySelector(".reset-tag-btn").addEventListener("click", () => {
       delete state.A[tag];
       saveState();
       renderAllCardsForTag(tag);
     });
+
+    // #10: ↑/↓ for Pinned group
+    if (groupId === "__pinned__") {
+      card.querySelector(".move-up-btn").addEventListener("click", () => {
+        const arr = Array.from(state.pinned);
+        const idx = arr.indexOf(tag);
+        if (idx <= 0) return;
+        [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
+        state.pinned = new Set(arr);
+        saveState();
+        renderCardList();
+      });
+      card.querySelector(".move-down-btn").addEventListener("click", () => {
+        const arr = Array.from(state.pinned);
+        const idx = arr.indexOf(tag);
+        if (idx < 0 || idx >= arr.length - 1) return;
+        [arr[idx], arr[idx + 1]] = [arr[idx + 1], arr[idx]];
+        state.pinned = new Set(arr);
+        saveState();
+        renderCardList();
+      });
+    }
 
     return card;
   }
@@ -1673,9 +1988,10 @@ button, input, select {
         });
         body.appendChild(cFrag);
         const cards = body.querySelectorAll(".tag-card");
-        cards.forEach((card, idx) => {
+        // #5: register ALL mounted cards immediately so polling catches them all
+        cards.forEach((card) => {
           cardObserver.observe(card);
-          if (idx < 6) state.visibleCards.set(card.dataset.cardKey, card.dataset.tag);
+          state.visibleCards.set(card.dataset.cardKey, card.dataset.tag);
         });
         scheduleVisibleBatchFetch();
       };
@@ -1701,6 +2017,7 @@ button, input, select {
           }
           body.innerHTML = "";
         }
+        saveState();
       });
 
       section.appendChild(headerBtn);
@@ -1730,39 +2047,34 @@ button, input, select {
     const runs = getDisplayedRunsForTag(tag);
     const baseRun = state.baseRun;
     const basePts = baseRun ? (state.seriesCache.get(seriesKey(baseRun, tag)) || []) : [];
-    const baseLatestRawVal = basePts.length > 0 ? basePts[basePts.length - 1][1] : null;
     const baseSmoothed = basePts.length > 0 ? applyEMA(basePts, state.ema) : [];
     const baseLatestPlottedY = baseSmoothed.length > 0 ? baseSmoothed[baseSmoothed.length - 1] : null;
+    // #6/#12: base run's last raw step and rel_time
+    const baseLastStep = basePts.length > 0 ? basePts[basePts.length - 1][0] : null;
+    const baseLastRel = basePts.length > 0 ? basePts[basePts.length - 1][3] : null;
 
-    // Populate latest value table
+    // Populate latest value table (#6: columns Run / Step / Latest / Step@Base / Rel@Base)
     const tbody = card.querySelector(".latest-tbody");
+    const hiddenSet = state.legendHidden.get(tag) || new Set();
     const rowsHtml = [];
     for (const run of runs) {
       const pts = state.seriesCache.get(seriesKey(run, tag));
       const color = runColor(run);
       const isBase = run === baseRun;
       const isGlobal = !isBase && state.globalRuns.includes(run);
-      let stepStr = "—";
-      let valStr = "—";
-      let diffStr = "—";
+      let stepStr = "—", valStr = "—", stepAtBaseStr = "—", relAtBaseStr = "—";
 
       if (pts && pts.length > 0) {
         const last = pts[pts.length - 1];
         stepStr = formatStep(last[0]);
         valStr = formatNumber(last[1]);
-        if (isBase) {
-          diffStr = "Base";
-        } else if (baseLatestRawVal !== null) {
-          const diff = last[1] - baseLatestRawVal;
-          const sign = diff > 0 ? "+" : "";
-          const absPart = `${sign}${formatNumber(diff)}`;
-          if (Math.abs(baseLatestRawVal) > 1e-12) {
-            const pct = (diff / Math.abs(baseLatestRawVal)) * 100;
-            const pctSign = pct > 0 ? "+" : "";
-            diffStr = `${absPart} (${pctSign}${pct.toFixed(1)}%)`;
-          } else {
-            diffStr = absPart;
-          }
+        if (baseLastStep !== null) {
+          const v = nearestPointValue(pts, baseLastStep, 0);
+          stepAtBaseStr = v !== null ? formatNumber(v) : "—";
+        }
+        if (baseLastRel !== null && Number.isFinite(baseLastRel)) {
+          const v = nearestPointValue(pts, baseLastRel, 3);
+          relAtBaseStr = v !== null ? formatNumber(v) : "—";
         }
       } else if (!state.seriesCache.has(seriesKey(run, tag))) {
         valStr = "...";
@@ -1773,7 +2085,7 @@ button, input, select {
         ? '<span class="pill">Base</span>'
         : (isGlobal ? '<span class="pill pill-global">Global</span>' : "");
       rowsHtml.push(`
-        <tr>
+        <tr class="${hiddenSet.has(run) ? "run-hidden" : ""}" data-run="${safeRun}">
           <td>
             <div class="run-cell">
               <span class="color-dot" style="background:${color}"></span>
@@ -1783,7 +2095,8 @@ button, input, select {
           </td>
           <td class="num mono">${stepStr}</td>
           <td class="num mono">${valStr}</td>
-          <td class="num mono">${diffStr}</td>
+          <td class="num mono">${stepAtBaseStr}</td>
+          <td class="num mono">${relAtBaseStr}</td>
         </tr>
       `);
     }
@@ -1799,14 +2112,7 @@ button, input, select {
     if (!chart) {
       chart = echarts.init(chartEl, null, { renderer: "canvas" });
       state.charts.set(cardKey, chart);
-      chart.on("legendselectchanged", (params) => {
-        const hidden = new Set();
-        for (const [name, selected] of Object.entries(params.selected || {})) {
-          if (!selected) hidden.add(name);
-        }
-        state.legendHidden.set(tag, hidden);
-        renderAllCardsForTag(tag);
-      });
+      // #1: ECharts legend removed — visibility controlled via Latest table row clicks
       chart.on("datazoom", () => {
         if (!state.cardZoomActive.has(cardKey)) return;
         const opt = chart.getOption();
@@ -1825,15 +2131,10 @@ button, input, select {
           const cached = state.cardDataCache.get(cardKey);
           if (cached && Number.isFinite(cached.xMin) && Number.isFinite(cached.xMax)) {
             const spanX = cached.xMax - cached.xMin;
-            const winXMin = cached.xMin + spanX * (nextX.start / 100);
-            const winXMax = cached.xMin + spanX * (nextX.end / 100);
-            const yBounds = computeYBoundsForXWindow(
-              cached.seriesList,
-              winXMin,
-              winXMax,
-              state.hideOutliers,
-              cached.baseLatestY
-            );
+            const wXMin = cached.xMin + spanX * (nextX.start / 100);
+            const wXMax = cached.xMin + spanX * (nextX.end / 100);
+            const pYs = buildProtectedYs(state.outlierMode, cached.seriesList, cached.baseLatestY, cached.baseLastStep, cached.baseLastRel, wXMin, wXMax);
+            const yBounds = computeYBoundsForXWindow(cached.seriesList, wXMin, wXMax, state.outlierMode, pYs);
             if (yBounds) {
               chart.setOption({
                 yAxis: { min: yBounds.min, max: yBounds.max },
@@ -1854,8 +2155,6 @@ button, input, select {
     const dark = isDarkMode();
     const axisColor = dark ? "#94a3b8" : "#64748b";
     const splitColor = dark ? "rgba(148,163,184,0.16)" : "rgba(100,116,139,0.16)";
-    const hiddenSet = state.legendHidden.get(tag) || new Set();
-    const selectedMap = {};
     const xMode = state.cardXMode.get(tag) || "step";
     const zoomActive = state.cardZoomActive.has(cardKey);
     const xZoom = state.cardXZoom.get(cardKey) || { start: 0, end: 100 };
@@ -1878,7 +2177,6 @@ button, input, select {
 
     for (const run of runs) {
       const isVisible = !hiddenSet.has(run);
-      selectedMap[run] = isVisible;
       const pts = state.seriesCache.get(seriesKey(run, tag)) || [];
       const smoothed = applyEMA(pts, state.ema);
       const data = [];
@@ -1887,8 +2185,7 @@ button, input, select {
         const xVal = xMode === "rel" ? p[3] : p[0];
         if (clipXMin !== null && xVal < clipXMin) continue;
         if (clipXMax !== null && xVal > clipXMax) continue;
-        const yVal = smoothed[i];
-        data.push([xVal, yVal, p[0], p[3]]);
+        data.push([xVal, smoothed[i], p[0], p[3], p[1]]); // [x, yEma, step, rel, raw]
         if (isVisible) {
           if (xVal < globalXMin) globalXMin = xVal;
           if (xVal > globalXMax) globalXMax = xVal;
@@ -1896,10 +2193,10 @@ button, input, select {
       }
 
       seriesListForBounds.push({ visible: isVisible, data });
+      if (!isVisible) continue; // #1: excluded from chart series if hidden
 
       const zVal = runZIndex(run);
       const lineWidth = run === baseRun ? 2.5 : (state.globalRuns.includes(run) ? 2.1 : 1.7);
-
       series.push({
         name: run,
         type: "line",
@@ -1912,19 +2209,48 @@ button, input, select {
         emphasis: { focus: "none" },
         data
       });
+      // Raw (pre-EMA) line: thin and translucent, under the EMA line
+      if (state.ema > 0) {
+        series.push({
+          name: `${run} (raw)`,
+          type: "line",
+          z: Math.max(0, zVal - 1),
+          showSymbol: false,
+          silent: true,
+          smooth: false,
+          lineStyle: { width: 1, opacity: 0.3, color: runColor(run) },
+          itemStyle: { color: runColor(run) },
+          emphasis: { focus: "none" },
+          data: data.map(d => [d[0], d[4]])
+        });
+      }
     }
+
+    // #7: one silent scatter per visible series for nearest-point highlight
+    const highlightSeries = series.filter(s => !s.name.endsWith(" (raw)")).map(s => ({
+      id: `hl_${s.name}`,
+      type: "scatter",
+      z: s.z + 1,
+      silent: true,
+      symbolSize: 9,
+      itemStyle: { color: runColor(s.name), borderColor: dark ? "#1e293b" : "#fff", borderWidth: 2 },
+      data: []
+    }));
 
     const effXMin = clipXMin !== null ? clipXMin : (Number.isFinite(globalXMin) ? globalXMin : null);
     const effXMax = clipXMax !== null ? clipXMax : (Number.isFinite(globalXMax) ? globalXMax : null);
 
-    state.cardDataCache.set(cardKey, {
-      xMin: effXMin,
-      xMax: effXMax,
-      seriesList: seriesListForBounds,
-      baseLatestY: baseLatestPlottedY
-    });
+    // Rel mode: align X ticks to 10m boundaries (1m when the span is under 1h)
+    let relAxisScale = null;
+    if (xMode === "rel") {
+      const axMin = clipXMin !== null ? clipXMin : effXMin;
+      const axMax = clipXMax !== null ? clipXMax : effXMax;
+      if (Number.isFinite(axMin) && Number.isFinite(axMax) && axMax > axMin) {
+        relAxisScale = alignedAxisScale(axMin, axMax, (axMax - axMin) < 3600 ? 60 : 600);
+      }
+    }
 
-    // Compute Y bounds for the currently visible X window (works both zoomed & unzoomed!)
+    // #11/#12: build protectedYs and store in cache for datazoom handler
     let winXMin = effXMin;
     let winXMax = effXMax;
     if (zoomActive && effXMin !== null && effXMax !== null && effXMax > effXMin) {
@@ -1932,51 +2258,30 @@ button, input, select {
       winXMin = effXMin + spanX * (xZoom.start / 100);
       winXMax = effXMin + spanX * (xZoom.end / 100);
     }
+    const protectedYs = buildProtectedYs(state.outlierMode, seriesListForBounds, hiddenSet.has(baseRun) ? null : baseLatestPlottedY, baseLastStep, baseLastRel, winXMin, winXMax);
+    const yBounds = computeYBoundsForXWindow(seriesListForBounds, winXMin, winXMax, state.outlierMode, protectedYs);
 
-    const yBounds = computeYBoundsForXWindow(
-      seriesListForBounds,
-      winXMin,
-      winXMax,
-      state.hideOutliers,
-      baseLatestPlottedY
-    );
+    state.cardDataCache.set(cardKey, {
+      xMin: effXMin,
+      xMax: effXMax,
+      seriesList: seriesListForBounds,
+      baseLatestY: hiddenSet.has(baseRun) ? null : baseLatestPlottedY,
+      baseLastStep,
+      baseLastRel
+    });
 
     const dataZoom = zoomActive
       ? [
+          { id: "dz_x_in", type: "inside", xAxisIndex: 0, start: xZoom.start, end: xZoom.end, filterMode: "none" },
           {
-            id: "dz_x_in",
-            type: "inside",
-            xAxisIndex: 0,
-            start: xZoom.start,
-            end: xZoom.end,
-            filterMode: "none"
-          },
-          {
-            id: "dz_x_sl",
-            type: "slider",
-            xAxisIndex: 0,
-            start: xZoom.start,
-            end: xZoom.end,
-            height: 22,
-            bottom: 4,
-            borderColor: splitColor,
-            handleSize: "120%",
+            id: "dz_x_sl", type: "slider", xAxisIndex: 0, start: xZoom.start, end: xZoom.end,
+            height: 22, bottom: 4, borderColor: splitColor, handleSize: "120%",
             textStyle: { color: axisColor, fontSize: 10 }
           },
           {
-            id: "dz_y_sl",
-            type: "slider",
-            yAxisIndex: 0,
-            start: yZoom.start,
-            end: yZoom.end,
-            width: 20,
-            right: 4,
-            top: 30,
-            bottom: 50,
-            borderColor: splitColor,
-            handleSize: "120%",
-            showDetail: false,
-            filterMode: "none"
+            id: "dz_y_sl", type: "slider", yAxisIndex: 0, start: yZoom.start, end: yZoom.end,
+            width: 20, right: 4, top: 30, bottom: 50, borderColor: splitColor, handleSize: "120%",
+            showDetail: false, filterMode: "none"
           }
         ]
       : [];
@@ -1987,7 +2292,7 @@ button, input, select {
         grid: {
           left: 50,
           right: zoomActive ? 32 : 12,
-          top: 28,
+          top: 10,
           bottom: zoomActive ? 48 : 24
         },
         tooltip: {
@@ -1998,42 +2303,37 @@ button, input, select {
           textStyle: { color: dark ? "#f1f5f9" : "#0f172a", fontSize: 12, fontFamily: "monospace" },
           formatter: (params) => {
             if (!Array.isArray(params) || params.length === 0) return "";
-            const headerVal = params[0].value[0];
-            const header =
-              xMode === "rel"
-                ? `Rel. Time: ${formatDuration(headerVal)}`
-                : `Step: ${formatStep(headerVal)}`;
-            const lines = [header];
-            for (const p of params) {
-              const extra = xMode === "rel" ? ` (step ${formatStep(p.value[2])})` : "";
-              lines.push(
-                `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${p.color};margin-right:6px;"></span>${escapeHtml(p.seriesName)}: ${formatNumber(p.value[1])}${extra}`
-              );
+            const axisX = params[0].axisValue;
+            const header = xMode === "rel"
+              ? `Rel. Time: ${formatRelHm(axisX)}`
+              : `Step: ${formatStep(axisX)}`;
+            const rows = [];
+            for (const s of series) {
+              if (!s.data || s.data.length === 0 || s.silent || s.name.endsWith(" (raw)")) continue;
+              let best = s.data[0], bestDist = Math.abs(s.data[0][0] - axisX);
+              for (let i = 1; i < s.data.length; i++) {
+                const d = Math.abs(s.data[i][0] - axisX);
+                if (d < bestDist) { bestDist = d; best = s.data[i]; }
+              }
+              rows.push({
+                name: s.name, ema: best[1], raw: best[4], isBase: s.name === baseRun,
+                atText: xMode === "rel" ? `${formatStep(best[2])} steps` : formatRelHm(best[3])
+              });
             }
-            return lines.join("<br>");
+            rows.sort((a, b) => b.ema - a.ema);
+            return buildTooltipHtml(header, rows, state.ema > 0);
           }
-        },
-        legend: {
-          type: "scroll",
-          top: 0,
-          left: 6,
-          right: 6,
-          itemWidth: 12,
-          itemHeight: 8,
-          textStyle: { color: axisColor, fontSize: 11 },
-          selected: selectedMap
         },
         dataZoom,
         xAxis: {
           type: "value",
           scale: true,
-          min: clipXMin !== null ? clipXMin : undefined,
-          max: clipXMax !== null ? clipXMax : undefined,
+          min: relAxisScale ? relAxisScale.min : (clipXMin !== null ? clipXMin : undefined),
+          max: relAxisScale ? relAxisScale.max : (clipXMax !== null ? clipXMax : undefined),
+          interval: relAxisScale ? relAxisScale.interval : undefined,
           axisLabel: {
-            color: axisColor,
-            fontSize: 10,
-            fontFamily: "monospace",
-            formatter: xMode === "rel" ? (v) => formatDuration(v) : undefined
+            color: axisColor, fontSize: 10, fontFamily: "monospace",
+            formatter: xMode === "rel" ? (v) => formatRelHm(v) : undefined
           },
           axisLine: { lineStyle: { color: splitColor } },
           splitLine: { show: false }
@@ -2044,17 +2344,37 @@ button, input, select {
           min: yBounds ? yBounds.min : undefined,
           max: yBounds ? yBounds.max : undefined,
           axisLabel: {
-            color: axisColor,
-            fontSize: 10,
-            fontFamily: "monospace",
+            color: axisColor, fontSize: 10, fontFamily: "monospace",
             formatter: (v) => formatNumber(v)
           },
           splitLine: { lineStyle: { color: splitColor } }
         },
-        series
+        series: [...series, ...highlightSeries]
       },
       { notMerge: true }
     );
+
+    // #7: update highlight scatter on hover, clear on mouse-out
+    chart.off("updateAxisPointer");
+    chart.on("updateAxisPointer", (params) => {
+      if (!params.axesInfo || params.axesInfo.length === 0) return;
+      const axisX = params.axesInfo[0].value;
+      const updates = series
+        .filter(s => s.data && s.data.length > 0 && !s.name.endsWith(" (raw)"))
+        .map(s => {
+          let best = s.data[0], bd = Math.abs(s.data[0][0] - axisX);
+          for (let i = 1; i < s.data.length; i++) {
+            const d = Math.abs(s.data[i][0] - axisX);
+            if (d < bd) { bd = d; best = s.data[i]; }
+          }
+          return { id: `hl_${s.name}`, data: [[best[0], best[1]]] };
+        });
+      chart.setOption({ series: updates });
+    });
+    chart.off("globalout");
+    chart.on("globalout", () => {
+      chart.setOption({ series: series.filter(s => !s.name.endsWith(" (raw)")).map(s => ({ id: `hl_${s.name}`, data: [] })) });
+    });
   }
 
   // Shared Run Selection Bottom Sheet (Base = single radio, Global / Compare = multi checkbox)
@@ -2077,6 +2397,7 @@ button, input, select {
       dom.runSheetHint.textContent = "Added only to this tag";
       state.sheetDraftSet = new Set(state.A[targetTag] || []);
     }
+    dom.runSheetReroll.style.display = mode === "global" ? "" : "none";
 
     renderRunSheetList();
     dom.runSheetBackdrop.classList.add("open");
@@ -2164,13 +2485,13 @@ button, input, select {
       saveState();
       updateGlobalBar();
       closeRunSheet();
-      scheduleVisibleBatchFetch();
+      renderCardList(); // #3: re-filter tags by new base
     } else if (state.sheetMode === "global") {
       state.globalRuns = state.runs.map(r => r.run).filter(name => state.sheetDraftSet.has(name));
       saveState();
       updateGlobalBar();
       closeRunSheet();
-      scheduleVisibleBatchFetch();
+      renderCardList(); // #3: re-filter tags by new global set
     } else if (state.sheetMode === "compare" && state.sheetTargetTag) {
       const tag = state.sheetTargetTag;
       const nextA = state.runs.map(r => r.run).filter(name => state.sheetDraftSet.has(name));
@@ -2204,7 +2525,7 @@ button, input, select {
     saveState();
     updateGlobalBar();
     closeResetSheet();
-    scheduleVisibleBatchFetch();
+    renderCardList(); // #3: re-filter tags by reset base
   }
 
   // Fullscreen Detail Modal (with X + Y zoom sliders & X-zoom auto Y-rescale)
@@ -2221,7 +2542,8 @@ button, input, select {
     dom.detailYMax.value = "";
     dom.detailStepMin.value = "";
     dom.detailStepMax.value = "";
-    dom.detailShowRaw.checked = false;
+    dom.detailShowRaw.checked = true;
+    state.detailHiddenRuns = new Set();
     dom.detailModal.classList.add("open");
 
     if (window.echarts) {
@@ -2246,13 +2568,8 @@ button, input, select {
             const spanX = c.xMax - c.xMin;
             const winXMin = c.xMin + spanX * (nextX.start / 100);
             const winXMax = c.xMin + spanX * (nextX.end / 100);
-            const yBounds = computeYBoundsForXWindow(
-              c.seriesList,
-              winXMin,
-              winXMax,
-              state.hideOutliers,
-              c.baseLatestY
-            );
+            const pYs = buildProtectedYs(state.outlierMode, c.seriesList, c.baseLatestY, c.baseLastStep, c.baseLastRel, winXMin, winXMax);
+            const yBounds = computeYBoundsForXWindow(c.seriesList, winXMin, winXMax, state.outlierMode, pYs);
             if (yBounds) {
               state.detailChart.setOption({
                 yAxis: { min: yBounds.min, max: yBounds.max },
@@ -2300,6 +2617,10 @@ button, input, select {
     const splitColor = dark ? "rgba(148,163,184,0.16)" : "rgba(100,116,139,0.16)";
 
     const basePts = baseRun ? (state.seriesCache.get(seriesKey(baseRun, tag)) || []) : [];
+    // #12: base run reference step/rel for protectedYs
+    const baseLastStep = basePts.length > 0 ? basePts[basePts.length - 1][0] : null;
+    const baseLastRel = basePts.length > 0 ? basePts[basePts.length - 1][3] : null;
+
     const mapX = (p) => {
       if (xMode === "wall") return p[2] * 1000;
       if (xMode === "rel") return p[3];
@@ -2336,16 +2657,17 @@ button, input, select {
       const zVal = runZIndex(run);
       const isBase = run === baseRun;
 
+      // #12: include step (p[0]) and rel (p[3]) in drawing data for protectedYs lookup
       const data = filtered.map((p, idx) => {
         const xv = mapX(p);
         if (xv < globalXMin) globalXMin = xv;
         if (xv > globalXMax) globalXMax = xv;
-        return [xv, smoothed[idx]];
+        return [xv, smoothed[idx], p[0], p[3], p[1]]; // [x, yEma, step, rel, raw]
       });
-      if (isBase && smoothed.length > 0) baseLatestY = smoothed[smoothed.length - 1];
-      seriesListForBounds.push({ visible: true, data });
+      if (isBase && smoothed.length > 0 && !state.detailHiddenRuns.has(run)) baseLatestY = smoothed[smoothed.length - 1];
+      seriesListForBounds.push({ visible: !state.detailHiddenRuns.has(run), run, data });
 
-      if (showRaw) {
+      if (showRaw && !state.detailHiddenRuns.has(run)) {
         series.push({
           name: `${run} (raw)`,
           type: "line",
@@ -2370,25 +2692,48 @@ button, input, select {
       });
     }
 
+    const lineSeries = series.filter(s => !s.silent);
+    // #7: highlight scatter series for detail modal
+    const highlightSeries = lineSeries.map(s => ({
+      id: `dhl_${s.name}`,
+      type: "scatter",
+      z: s.z + 1,
+      silent: true,
+      symbolSize: 10,
+      itemStyle: { color: runColor(s.name), borderColor: dark ? "#1e293b" : "#fff", borderWidth: 2 },
+      data: []
+    }));
+
     const effXMin = clipXMin !== null ? clipXMin : (Number.isFinite(globalXMin) ? globalXMin : null);
     const effXMax = clipXMax !== null ? clipXMax : (Number.isFinite(globalXMax) ? globalXMax : null);
+
+    // Rel mode: align X ticks to 10m boundaries (1m when the span is under 1h)
+    let detRelAxisScale = null;
+    if (xMode === "rel") {
+      const axMin = clipXMin !== null ? clipXMin : effXMin;
+      const axMax = clipXMax !== null ? clipXMax : effXMax;
+      if (Number.isFinite(axMin) && Number.isFinite(axMax) && axMax > axMin) {
+        detRelAxisScale = alignedAxisScale(axMin, axMax, (axMax - axMin) < 3600 ? 60 : 600);
+      }
+    }
+
+    // #11/#12: protectedYs for detail
+    const detProtectedYs = yMode === "auto"
+      ? buildProtectedYs(state.outlierMode, seriesListForBounds, baseLatestY, baseLastStep, baseLastRel, effXMin, effXMax)
+      : [];
 
     state.detailDataCache = {
       xMin: effXMin,
       xMax: effXMax,
       seriesList: seriesListForBounds,
-      baseLatestY
+      baseLatestY,
+      baseLastStep,
+      baseLastRel
     };
 
     const yBounds =
       yMode === "auto"
-        ? computeYBoundsForXWindow(
-            seriesListForBounds,
-            effXMin,
-            effXMax,
-            state.hideOutliers,
-            baseLatestY
-          )
+        ? computeYBoundsForXWindow(seriesListForBounds, effXMin, effXMax, state.outlierMode, detProtectedYs)
         : null;
 
     state.detailChart.setOption(
@@ -2400,13 +2745,37 @@ button, input, select {
           confine: true,
           backgroundColor: dark ? "#1e293b" : "#ffffff",
           borderColor: dark ? "#334155" : "#cbd5e1",
-          textStyle: { color: dark ? "#f1f5f9" : "#0f172a", fontSize: 12, fontFamily: "monospace" }
+          textStyle: { color: dark ? "#f1f5f9" : "#0f172a", fontSize: 12, fontFamily: "monospace" },
+          formatter: (params) => {
+            if (!Array.isArray(params) || params.length === 0) return "";
+            const axisX = params[0].axisValue;
+            const header = xMode === "wall"
+              ? new Date(axisX).toLocaleString()
+              : (xMode === "rel" ? `Rel. Time: ${formatRelHm(axisX)}` : `Step: ${formatStep(axisX)}`);
+            const rows = [];
+            for (const s of series) {
+              if (!s.data || s.data.length === 0 || s.silent || s.name.endsWith(" (raw)")) continue;
+              let best = s.data[0];
+              let bestDist = Math.abs(s.data[0][0] - axisX);
+              for (let i = 1; i < s.data.length; i++) {
+                const d = Math.abs(s.data[i][0] - axisX);
+                if (d < bestDist) { bestDist = d; best = s.data[i]; }
+              }
+              rows.push({
+                name: s.name, ema: best[1], raw: best[4], isBase: s.name === baseRun,
+                atText: xMode === "step" ? formatRelHm(best[3]) : `${formatStep(best[2])} steps`
+              });
+            }
+            rows.sort((a, b) => b.ema - a.ema);
+            return buildTooltipHtml(header, rows, state.ema > 0);
+          }
         },
         legend: {
           type: "scroll",
           top: 2,
           textStyle: { color: axisColor, fontSize: 11 },
-          data: runs
+          data: runs,
+          selected: Object.fromEntries(runs.map(r => [r, !state.detailHiddenRuns.has(r)]))
         },
         dataZoom: [
           {
@@ -2445,13 +2814,14 @@ button, input, select {
         xAxis: {
           type: xMode === "wall" ? "time" : "value",
           scale: true,
-          min: clipXMin !== null ? clipXMin : undefined,
-          max: clipXMax !== null ? clipXMax : undefined,
+          min: detRelAxisScale ? detRelAxisScale.min : (clipXMin !== null ? clipXMin : undefined),
+          max: detRelAxisScale ? detRelAxisScale.max : (clipXMax !== null ? clipXMax : undefined),
+          interval: detRelAxisScale ? detRelAxisScale.interval : undefined,
           axisLabel: {
             color: axisColor,
             fontSize: 11,
             fontFamily: "monospace",
-            formatter: xMode === "rel" ? (v) => formatDuration(v) : undefined
+            formatter: xMode === "rel" ? (v) => formatRelHm(v) : undefined
           },
           axisLine: { lineStyle: { color: splitColor } },
           splitLine: { lineStyle: { color: splitColor } }
@@ -2475,10 +2845,37 @@ button, input, select {
           },
           splitLine: { lineStyle: { color: splitColor } }
         },
-        series
+        series: [...series, ...highlightSeries]
       },
       { notMerge: true }
     );
+
+    // #7: update highlight scatter on hover, clear on mouse-out
+    state.detailChart.off("legendselectchanged");
+    state.detailChart.on("legendselectchanged", (params) => {
+      state.detailHiddenRuns = new Set(runs.filter(r => params.selected && params.selected[r] === false));
+      renderDetailChart();
+    });
+    state.detailChart.off("updateAxisPointer");
+    state.detailChart.on("updateAxisPointer", (params) => {
+      if (!params.axesInfo || params.axesInfo.length === 0) return;
+      const axisX = params.axesInfo[0].value;
+      const updates = lineSeries
+        .filter(s => s.data && s.data.length > 0)
+        .map(s => {
+          let best = s.data[0], bd = Math.abs(s.data[0][0] - axisX);
+          for (let i = 1; i < s.data.length; i++) {
+            const d = Math.abs(s.data[i][0] - axisX);
+            if (d < bd) { bd = d; best = s.data[i]; }
+          }
+          return { id: `dhl_${s.name}`, data: [[best[0], best[1]]] };
+        });
+      state.detailChart.setOption({ series: updates });
+    });
+    state.detailChart.off("globalout");
+    state.detailChart.on("globalout", () => {
+      state.detailChart.setOption({ series: lineSeries.map(s => ({ id: `dhl_${s.name}`, data: [] })) });
+    });
   }
 
   // Initial load & 15s polling
@@ -2602,8 +2999,12 @@ button, input, select {
     if (state.autoRefresh) loadMetadata(false).catch(() => {});
   });
 
+  dom.reloadBtn.addEventListener("click", () => {
+    loadMetadata(false).catch(() => {});
+  });
+
   dom.hideOutliersBtn.addEventListener("click", () => {
-    state.hideOutliers = !state.hideOutliers;
+    state.outlierMode = (state.outlierMode + 1) % 3;
     saveState();
     updateGlobalBar();
     renderAllVisibleCards();
@@ -2633,16 +3034,44 @@ button, input, select {
 
   dom.expandAllBtn.addEventListener("click", () => {
     for (const g of buildGroupedTags()) state.expandedGroups.add(g.id);
+    saveState();
     renderCardList();
   });
 
   dom.collapseAllBtn.addEventListener("click", () => {
     state.expandedGroups.clear();
+    saveState();
     renderCardList();
   });
 
   dom.runSheetSearch.addEventListener("input", renderRunSheetList);
   dom.runSheetCancel.addEventListener("click", closeRunSheet);
+  dom.runSheetReroll.addEventListener("click", () => {
+    const runs = [...state.sheetDraftSet];
+    if (runs.length === 0) return;
+    // Shuffle for variety on repeated clicks
+    for (let i = runs.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [runs[i], runs[j]] = [runs[j], runs[i]];
+    }
+    // Start with base run's color as a fixed anchor to avoid
+    const used = state.baseRun ? [hashColor(state.baseRun)] : [];
+    for (const run of runs) {
+      // Pick the BIG_PALETTE color that maximizes min-distance to all already-used colors
+      let bestColor = BIG_PALETTE[0], bestDist = -1;
+      for (const c of BIG_PALETTE) {
+        const minDist = used.length === 0 ? Infinity
+          : used.reduce((m, u) => Math.min(m, colorDist(c, u)), Infinity);
+        if (minDist > bestDist) { bestDist = minDist; bestColor = c; }
+      }
+      state.colorOverrides.set(run, bestColor);
+      used.push(bestColor);
+    }
+    saveState();
+    renderRunSheetList();
+    renderAllVisibleCards();
+    if (state.detailTag) renderDetailChart();
+  });
   dom.runSheetConfirm.addEventListener("click", applyRunSheet);
   dom.runSheetBackdrop.addEventListener("click", (e) => {
     if (e.target === dom.runSheetBackdrop) closeRunSheet();
@@ -2681,6 +3110,14 @@ button, input, select {
       if (state.detailTag) renderDetailChart();
     });
   }
+
+  // #4: track global-bar height → CSS var --global-bar-h for sticky group headers
+  const globalBarEl = document.querySelector(".global-bar");
+  const setGlobalBarHeight = () => {
+    document.documentElement.style.setProperty("--global-bar-h", `${globalBarEl.offsetHeight}px`);
+  };
+  setGlobalBarHeight();
+  new ResizeObserver(setGlobalBarHeight).observe(globalBarEl);
 
   // Boot
   loadMetadata(true)

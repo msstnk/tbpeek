@@ -1,6 +1,6 @@
 # tbpeak
 
-A mobile-first, read-only TensorBoard scalar log viewer built with Python 3.12+ (FastAPI + uvicorn) and a single-file English SPA using ECharts 5 via CDN.
+A mobile-first TensorBoard scalar log viewer built with Python 3.12+ (FastAPI + uvicorn) and a single-file SPA using ECharts 5 via CDN.
 
 ## Features
 
@@ -17,7 +17,7 @@ A mobile-first, read-only TensorBoard scalar log viewer built with Python 3.12+ 
 - **Sticky Chart Controls**:
   - **Hide Outliers**: Clips extreme Y-axis outliers while always keeping the Base Run's latest value visible.
   - **Base Range**: Restricts X-axis and Y-autoscaling to the Base Run's range.
-  - **Log-Scaled EMA Slider**: Uses TensorBoard's exact bias-corrected EMA formula with a logarithmic slider mapping (`0.000`–`0.999`, so `0.900`, `0.968`, `0.990`, `0.999` are smoothly controllable on long runs).
+  - **EMA Slider**: Uses TensorBoard's exact bias-corrected EMA formula with a logarithmic slider mapping.
 - **Mobile X & Y Zoom with Auto Y-Rescaling**: Per-card `Zoom` toggle (`X+`, `Y+`, `1:1`, bottom X slider, and right-side Y slider). Zooming along X automatically rescales the Y-axis to the min/max of the visible X window.
 - **Continuous Stitched Relative Time**: Per-chart `Step` / `Rel. Time` toggle that interpolates gaps between split `events.out.tfevents.*` files using each tag's average within-file interval.
 
