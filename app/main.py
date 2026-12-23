@@ -17,7 +17,7 @@ from app.models import (
 )
 from app.store import LogStore
 
-STATIC_INDEX_PATH = Path(__file__).parent / "static" / "index.html"
+STATIC_DIR = Path(__file__).parent / "static"
 
 
 def create_app(
@@ -44,7 +44,10 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     def serve_index() -> HTMLResponse:
-        html = STATIC_INDEX_PATH.read_text(encoding="utf-8")
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        css = (STATIC_DIR / "app.css").read_text(encoding="utf-8")
+        js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+        html = html.replace("/*__APP_CSS__*/", css).replace("/*__APP_JS__*/", js)
         return HTMLResponse(
             content=html,
             headers={"Cache-Control": "no-cache"},
