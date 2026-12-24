@@ -1630,6 +1630,14 @@ def train(args: argparse.Namespace) -> None:
         dropout=0.1,
     ).to(device)
     head = TrendHead(latent_dim=128, hidden_dim=args.head_hidden).to(device)
+    # Compiled views for training/eval only. The raw modules stay the
+    # source for the optimizer, checkpoints and ONNX export. The loss
+    # calls encode_all (not forward) on the encoder, so that method is
+    # what gets compiled; export uses forward, which is unaffected.
+    head_run = head
+    if not args.no_compile:
+        model.encode_all = torch.compile(model.encode_all, dynamic=True)
+        head_run = torch.compile(head, dynamic=True)
     # Least-squares projection of a 64-point target onto the head's
     # cosine basis, precomputed once for the trend loss.
     phi_pinv = torch.linalg.pinv(head.phi.detach().float()).to(device)
@@ -1666,7 +1674,7 @@ def train(args: argparse.Namespace) -> None:
             d_inputs, d_targets = _unpack_dense_batch(batch, device)
             loss, _, _, _, _ = combined_loss_dense(
                 model,
-                head,
+                head_run,
                 d_inputs,
                 d_targets,
                 phi_pinv,
@@ -1701,7 +1709,7 @@ def train(args: argparse.Namespace) -> None:
         train_loss = running_loss / len(train_loader)
         val_loss, val_nll, val_mae16, val_mae64, val_diag = evaluate(
             model,
-            head,
+            head_run,
             val_loader,
             device,
             phi_pinv,
@@ -1770,6 +1778,7 @@ def train(args: argparse.Namespace) -> None:
         pt_path,
         head_pt_path,
     )
+    model.__dict__.pop("encode_all", None)  # drop the compiled override
     model.load_state_dict(torch.load(pt_path, map_location="cpu", weights_only=True))
     head.load_state_dict(
         torch.load(head_pt_path, map_location="cpu", weights_only=True)
@@ -1856,6 +1865,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--no-compile",
+        action="store_true",
+        help="skip torch.compile (debugging)",
+    )
     parser.add_argument(
         "--load-workers",
         type=int,
