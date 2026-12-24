@@ -79,7 +79,7 @@
     seriesCache: new Map(),     // `${run}\0${tag}` -> [[step, value, wall_time, rel_time], ...]
     legendHidden: new Map(),    // tag -> Set(run)
     forecastTags: new Set(),    // tag -> Base forecast line visible
-    forecastCache: new Map(),   // seriesKey -> {status, lastStep, chunks}
+    forecastCache: new Map(),   // seriesKey -> {status, lastStep, chunks, line}
     forecastInFlight: new Set(),
     cardHeightScale: new Map(), // tag -> 1 | 1.5 | 2
     visibleCards: new Map(),    // cardKey -> tag
@@ -1540,6 +1540,8 @@
   const TREND_MAX_POINTS = 10240;
   const TREND_MIN_POINTS = 20;
   const TREND_BAND_K = 2; // band half-width in Laplace scales (~86% coverage)
+  const TREND_REFINE_STAGES = [16, 64]; // factor-4 refiner: 4 -> 16 -> 64
+  const TREND_REFINE_BUDGET_MS = 1000; // stop refining when one call exceeds this
   let trendSessionPromise = null;
 
   function getTrendSession() {
@@ -1552,6 +1554,35 @@
       trendSessionPromise.catch(() => {}); // failure stays cached; power law covers it
     }
     return trendSessionPromise;
+  }
+
+  let refinerSessionPromise = null;
+
+  function getRefinerSession() {
+    if (!refinerSessionPromise) {
+      refinerSessionPromise = (async () => {
+        if (!window.ort) throw new Error("onnxruntime-web not loaded");
+        return await ort.InferenceSession.create("/trend_refiner.onnx", { executionProviders: ["wasm"] });
+      })();
+      refinerSessionPromise.catch(() => {}); // failure stays cached; encoder line stands
+    }
+    return refinerSessionPromise;
+  }
+
+  // One factor-4 refinement step: chunk mean levels (normalized space)
+  // at resolution N -> 4N. pos holds the chunk center fractions.
+  async function trendRefineStep(latent, levelsNorm) {
+    const session = await getRefinerSession();
+    const n = levelsNorm.length;
+    const pos = new Float32Array(n);
+    for (let j = 0; j < n; j++) pos[j] = (j + 0.5) / n;
+    const feeds = {
+      latent: new ort.Tensor("float32", Float32Array.from(latent), [1, latent.length]),
+      values_in: new ort.Tensor("float32", Float32Array.from(levelsNorm), [1, n]),
+      pos: new ort.Tensor("float32", pos, [1, n])
+    };
+    const out = await session.run(feeds);
+    return Array.from(out.values.data);
   }
 
   function trendBuildInput(values, horizon) {
@@ -1583,26 +1614,43 @@
     let acc = 0;
     for (let i = n - tailK; i < n; i++) acc += norm[i];
     acc /= tailK;
-    const levels = [], lows = [], highs = [];
+    const levels = [], lows = [], highs = [], levelsNorm = [];
     for (let c = 0; c < TREND_CHUNKS; c++) {
       acc += mu[c];
+      levelsNorm.push(acc);
       const level = mean + std * acc;
       const band = sigma[c] * std * TREND_BAND_K;
       levels.push(level);
       lows.push(level - band);
       highs.push(level + band);
     }
-    return { levels, lows, highs };
+    return { levels, lows, highs, levelsNorm };
   }
 
-  // Chunk centers sit at fractional point indices n + (c + 0.5) *
-  // horizon / 4; converted to step / rel with the tail's mean interval.
-  function trendComputeChunks(points, mu, sigma) {
+  // Map chunk mean levels (normalized space) at any resolution to
+  // drawable points: centers sit at fractional point indices
+  // n + (j + 0.5) * horizon / R, converted to step / rel with the
+  // tail's mean interval.
+  function trendLevelsToLine(ctx, levelsNorm) {
+    const r = levelsNorm.length;
+    const line = [];
+    for (let j = 0; j < r; j++) {
+      const ahead = ctx.n + (j + 0.5) * ctx.horizon / r - (ctx.n - 1);
+      line.push({
+        step: ctx.lastStep + ahead * ctx.stepInt,
+        rel: ctx.lastRel + ahead * ctx.relInt,
+        value: ctx.mean + ctx.std * levelsNorm[j]
+      });
+    }
+    return line;
+  }
+
+  function trendComputeChunks(points, mu, sigma, latent) {
     const pts = points.slice(-TREND_MAX_POINTS);
     const n = pts.length;
     const horizon = Math.max(1, Math.floor(n * 0.25));
     const built = trendBuildInput(pts.map(p => p[1]), horizon);
-    const { levels, lows, highs } = trendRestoreChunks(mu, sigma, built.norm, built.mean, built.std, horizon);
+    const { levels, lows, highs, levelsNorm } = trendRestoreChunks(mu, sigma, built.norm, built.mean, built.std, horizon);
     const tailStart = Math.max(0, n - 257);
     let stepInt = 1, relInt = 0, cnt = 0, sSum = 0, rSum = 0;
     for (let i = tailStart + 1; i < n; i++) {
@@ -1611,18 +1659,23 @@
       cnt++;
     }
     if (cnt > 0) { stepInt = sSum / cnt; relInt = rSum / cnt; }
+    const ctx = {
+      n, horizon, stepInt, relInt,
+      lastStep: pts[n - 1][0], lastRel: pts[n - 1][3],
+      mean: built.mean, std: built.std
+    };
+    const line = trendLevelsToLine(ctx, levelsNorm);
     const chunks = [];
     for (let c = 0; c < TREND_CHUNKS; c++) {
-      const ahead = n + (c + 0.5) * horizon / TREND_CHUNKS - (n - 1);
       chunks.push({
-        step: pts[n - 1][0] + ahead * stepInt,
-        rel: pts[n - 1][3] + ahead * relInt,
+        step: line[c].step,
+        rel: line[c].rel,
         value: levels[c],
         low: lows[c],
         high: highs[c]
       });
     }
-    return chunks;
+    return { chunks, line, ctx, levelsNorm, latent };
   }
 
   async function trendRunInference(points) {
@@ -1639,7 +1692,8 @@
       horizon_steps: new ort.Tensor("float32", Float32Array.from([horizon]), [1])
     };
     const out = await session.run(feeds);
-    return trendComputeChunks(points, Array.from(out.mu.data), Array.from(out.sigma.data));
+    const latent = out.latent ? Float32Array.from(out.latent.data) : null;
+    return trendComputeChunks(points, Array.from(out.mu.data), Array.from(out.sigma.data), latent);
   }
 
   // ONNX forecast: fetch the raw series, infer in the browser. Cached
@@ -1659,8 +1713,31 @@
         });
         if (!res.ok) throw new Error(`raw-series ${res.status}`);
         const body = await res.json();
-        const chunks = await trendRunInference(body.points);
-        state.forecastCache.set(key, { status: "ok", lastStep, chunks });
+        const result = await trendRunInference(body.points);
+        const entry = { status: "ok", lastStep, chunks: result.chunks, line: result.line, refineMs: [] };
+        state.forecastCache.set(key, entry);
+        renderAllCardsForTag(tag);
+        // Progressive refinement (factor 4): 4 -> 16 -> 64 line points.
+        // The band stays at the encoder's 4-chunk resolution. Each call
+        // is timed; stop when one call exceeds the CPU budget or the
+        // entry was superseded by a newer forecast.
+        if (result.latent) {
+          let levels = result.levelsNorm;
+          try {
+            for (const target of TREND_REFINE_STAGES) {
+              if (state.forecastCache.get(key) !== entry) break;
+              const t0 = performance.now();
+              levels = await trendRefineStep(result.latent, levels);
+              const ms = performance.now() - t0;
+              entry.refineMs.push(ms);
+              if (levels.length !== target) break;
+              if (state.forecastCache.get(key) !== entry) break;
+              entry.line = trendLevelsToLine(result.ctx, levels);
+              renderAllCardsForTag(tag);
+              if (ms > TREND_REFINE_BUDGET_MS) break;
+            }
+          } catch (e) { /* keep the finest line computed so far */ }
+        }
       } catch (e) {
         state.forecastCache.set(key, { status: "error", lastStep, chunks: null });
       } finally {
@@ -1959,11 +2036,12 @@
         if (!fEntry || fEntry.lastStep !== baseLast[2]) fetchForecast(baseRun, tag, baseLast[2]);
         if (fEntry && fEntry.status === "ok" && fEntry.chunks && fEntry.chunks.length > 0) {
           const xk = xMode === "rel" ? "rel" : "step";
+          const lineSrc = (fEntry.line && fEntry.line.length > 0) ? fEntry.line : fEntry.chunks;
           const pts = [[baseLast[0], baseLast[1]]];
+          for (const ch of lineSrc) pts.push([ch[xk], ch.value]);
           const lo = [[baseLast[0], baseLast[1]]];
           const hiAbs = [[baseLast[0], baseLast[1]]];
           for (const ch of fEntry.chunks) {
-            pts.push([ch[xk], ch.value]);
             lo.push([ch[xk], ch.low]);
             hiAbs.push([ch[xk], ch.high]);
           }
