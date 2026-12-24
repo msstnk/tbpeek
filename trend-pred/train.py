@@ -134,7 +134,63 @@ def _load_single_tfevents_file(
 _CACHE_INDEX_KEY = "__index__"
 
 
-def _save_tfevents_cache(grouped: dict[Path, list[np.ndarray]], cp: Path) -> None:
+class _CacheMismatch(Exception):
+    pass
+
+
+def _tfevents_fingerprint(
+    logs_dir: str | Path,
+    min_length: int,
+    tag_keywords: list[str] | None,
+    max_scalars_per_tag: int,
+    event_files: list[Path] | None = None,
+) -> dict:
+    """Scan parameters plus [path, size_bytes, mtime_ns] per source file.
+
+    Round-trips through JSON so it compares equal to a stored fingerprint.
+    """
+    if event_files is None:
+        event_files = sorted(Path(logs_dir).rglob("events.out.tfevents.*"))
+    sources = []
+    for ef in event_files:
+        st = os.stat(ef)
+        sources.append([str(ef), st.st_size, st.st_mtime_ns])
+    return json.loads(
+        json.dumps(
+            {
+                "params": {
+                    "logs_dir": str(logs_dir),
+                    "min_length": min_length,
+                    "tag_keywords": tag_keywords,
+                    "max_scalars_per_tag": max_scalars_per_tag,
+                },
+                "sources": sources,
+            }
+        )
+    )
+
+
+def _fingerprint_diff(old: dict | None, new: dict) -> str | None:
+    """Returns a human-readable reason the fingerprints differ, or None."""
+    if old is None:
+        return "cache has no fingerprint"
+    if old["params"] != new["params"]:
+        return f"scan parameters changed: {old['params']} -> {new['params']}"
+    o = {r[0]: r for r in old["sources"]}
+    n = {r[0]: r for r in new["sources"]}
+    added, removed = sorted(n.keys() - o.keys()), sorted(o.keys() - n.keys())
+    changed = sorted(k for k in n.keys() & o.keys() if n[k] != o[k])
+    if added or removed or changed:
+        return (
+            f"source files differ: {len(added)} added, {len(removed)} removed, "
+            f"{len(changed)} changed (size/mtime)"
+        )
+    return None
+
+
+def _save_tfevents_cache(
+    grouped: dict[Path, list[np.ndarray]], cp: Path, fingerprint: dict
+) -> None:
     """Writes the grouped series to an .npz cache.
 
     One array per series under key f"{file_idx:04d}_{series_idx:05d}", plus a
@@ -146,6 +202,7 @@ def _save_tfevents_cache(grouped: dict[Path, list[np.ndarray]], cp: Path) -> Non
     index = {
         "files": [str(p) for p in files],
         "counts": [len(grouped[p]) for p in files],
+        "fingerprint": fingerprint,
     }
     arrays: dict[str, np.ndarray] = {
         _CACHE_INDEX_KEY: np.frombuffer(
@@ -161,10 +218,19 @@ def _save_tfevents_cache(grouped: dict[Path, list[np.ndarray]], cp: Path) -> Non
     logger.info("Saved tfevents cache to: %s", cp)
 
 
-def _load_tfevents_cache(cp: Path) -> dict[Path, list[np.ndarray]]:
-    """Loads an .npz cache written by _save_tfevents_cache."""
+def _load_tfevents_cache(
+    cp: Path, fingerprint: dict
+) -> dict[Path, list[np.ndarray]] | None:
+    """Loads an .npz cache written by _save_tfevents_cache.
+
+    Returns None (after logging why) if its fingerprint does not match.
+    """
     with np.load(cp) as z:
         index = json.loads(z[_CACHE_INDEX_KEY].tobytes().decode("utf-8"))
+        diff = _fingerprint_diff(index.get("fingerprint"), fingerprint)
+        if diff is not None:
+            logger.info("Cache %s rejected: %s. Rescanning.", cp, diff)
+            return None
         grouped: dict[Path, list[np.ndarray]] = {}
         for fi, (fname, count) in enumerate(
             zip(index["files"], index["counts"], strict=True)
@@ -185,12 +251,18 @@ def load_tfevents_grouped(
     Recursively loads events.out.tfevents.* files under logs_dir using multiple
     processes and returns a mapping from event file path to scalar series.
     """
+    fingerprint = None
     if cache_path is not None:
         cp = Path(cache_path)
-        if cp.exists():
+        if cp.exists() and Path(logs_dir).exists():
             logger.info("Loading cached tfevents data from: %s", cp)
             try:
-                grouped = _load_tfevents_cache(cp)
+                fingerprint = _tfevents_fingerprint(
+                    logs_dir, min_length, tag_keywords, max_scalars_per_tag
+                )
+                grouped = _load_tfevents_cache(cp, fingerprint)
+                if grouped is None:
+                    raise _CacheMismatch
                 total_series = sum(len(v) for v in grouped.values())
                 logger.info(
                     "Loaded %d scalar series from %d files (cache).",
@@ -198,6 +270,8 @@ def load_tfevents_grouped(
                     len(grouped),
                 )
                 return grouped
+            except _CacheMismatch:
+                pass
             except Exception as e:
                 logger.warning(
                     "Failed to read cache %s (%s). Rebuilding from raw files.", cp, e
@@ -211,6 +285,11 @@ def load_tfevents_grouped(
     if not event_files:
         raise FileNotFoundError(
             f"No events.out.tfevents.* files found under: {logs_path.resolve()}"
+        )
+
+    if cache_path is not None and fingerprint is None:
+        fingerprint = _tfevents_fingerprint(
+            logs_dir, min_length, tag_keywords, max_scalars_per_tag, event_files
         )
 
     cpu_count = os.cpu_count() or 4
@@ -277,7 +356,7 @@ def load_tfevents_grouped(
         )
 
     if cache_path is not None:
-        _save_tfevents_cache(grouped, Path(cache_path))
+        _save_tfevents_cache(grouped, Path(cache_path), fingerprint)
 
     return grouped
 
@@ -1555,7 +1634,9 @@ def train(args: argparse.Namespace) -> None:
         [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else None
     )
     min_length = args.min_in_steps + args.num_chunks
-    cache_path = None if args.no_cache else (out_dir / "tfevents_cache.npz")
+    cache_path = None if args.no_cache else (
+        Path(__file__).parent / "data" / ".cache" / "tfevents_cache.npz"
+    )
 
     grouped = load_tfevents_grouped(
         logs_dir=args.logs_dir,
@@ -1890,7 +1971,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-cache",
         action="store_true",
-        help="Disable reading/writing tfevents_cache.npz",
+        help="Disable reading/writing data/.cache/tfevents_cache.npz",
     )
     parser.add_argument(
         "--dense-cache-size",
