@@ -22,6 +22,7 @@ from app.store import LogStore
 
 STATIC_DIR = Path(__file__).parent / "static"
 MODEL_PATH = Path(__file__).resolve().parent / "assets" / "trend_predictor.onnx"
+REFINER_MODEL_PATH = Path(__file__).resolve().parent / "assets" / "trend_refiner.onnx"
 
 
 def create_app(
@@ -90,6 +91,14 @@ def create_app(
     def get_forecast_model() -> FileResponse:
         return FileResponse(
             MODEL_PATH,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.get("/trend_refiner.onnx")
+    def get_refiner_model() -> FileResponse:
+        return FileResponse(
+            REFINER_MODEL_PATH,
             media_type="application/octet-stream",
             headers={"Cache-Control": "public, max-age=86400"},
         )
