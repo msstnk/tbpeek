@@ -29,7 +29,13 @@ from tensorboard.backend.event_processing.event_accumulator import EventAccumula
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.dataloader import default_collate
 
-from model import TrendPredictor, export_onnx, laplace_nll_loss
+from model import (
+    RefinerModel,
+    TrendPredictor,
+    export_onnx,
+    export_refiner_onnx,
+    laplace_nll_loss,
+)
 
 
 def set_seed(seed: int) -> None:
@@ -287,12 +293,25 @@ class TFEventsTrendDataset(Dataset):
         deterministic: bool = False,
         augment: bool = False,
         seed: int = 42,
+        refine_steps: int = 4,
+        refine_factor: int = 2,
+        min_points_per_chunk: int = 2,
     ) -> None:
         self.patch_size = patch_size
         self.min_in_steps = min_in_steps
         self.max_patches = max_patches
         self.max_in_steps = max_patches * patch_size
         self.num_chunks = num_chunks
+        self.refine_steps = refine_steps
+        self.refine_factor = refine_factor
+        self.min_points_per_chunk = min_points_per_chunk
+        # Chunk counts the refiner is supervised on, multiplied by
+        # refine_factor per step: 4 -> 8 -> 16 -> 32 -> 64 for the
+        # defaults (factor 2); 4 -> 16 -> 64 with factor 4.
+        self.refine_chunks = [
+            num_chunks * (refine_factor**step)
+            for step in range(1, refine_steps + 1)
+        ]
         self.min_horizon_ratio = min_horizon_ratio
         self.max_horizon_ratio = max_horizon_ratio
         self.samples_per_epoch = samples_per_epoch
@@ -322,14 +341,7 @@ class TFEventsTrendDataset(Dataset):
         val = np.exp(rng.uniform(np.log(low), np.log(high + 1e-6)))
         return int(np.clip(round(val), low, high))
 
-    def __getitem__(self, idx: int) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ]:
+    def __getitem__(self, idx: int) -> tuple:
         rng = (
             np.random.default_rng(self.seed + idx)
             if self.deterministic
@@ -417,12 +429,16 @@ class TFEventsTrendDataset(Dataset):
         mask[:num_patches] = True
         last_idx = num_patches - 1
 
-        # 6. Predict normalized value deltas per chunk (scale-invariant across horizon lengths)
+        # 6. Targets. Level 0 keeps the original form: per-chunk mean
+        # deltas relative to the previous chunk mean (tail mean first).
+        # The refiner steps are supervised on chunk mean *levels* relative
+        # to the tail mean at each doubled resolution.
         boundaries = np.linspace(0, out_len, self.num_chunks + 1, dtype=np.int64)
         target_deltas = np.zeros(self.num_chunks, dtype=np.float32)
 
         tail_k = max(1, min(in_len, max(1, out_len // (self.num_chunks * 2))))
-        prev_val = float(np.mean(in_norm[-tail_k:]))
+        tail_ref = float(np.mean(in_norm[-tail_k:]))
+        prev_val = tail_ref
 
         for c in range(self.num_chunks):
             c_start = int(boundaries[c])
@@ -433,6 +449,21 @@ class TFEventsTrendDataset(Dataset):
 
         target_deltas = np.clip(target_deltas, -10.0, 10.0)
 
+        level_targets: list[torch.Tensor] = []
+        level_valid = np.zeros(len(self.refine_chunks), dtype=np.bool_)
+        for li, chunks in enumerate(self.refine_chunks):
+            b = np.linspace(0, out_len, chunks + 1, dtype=np.int64)
+            means = np.zeros(chunks, dtype=np.float32)
+            for c in range(chunks):
+                seg = out_norm[int(b[c]) : int(b[c + 1])]
+                # Empty chunks occur when out_len < chunks; that level is
+                # masked out by level_valid below, so 0.0 is a placeholder.
+                means[c] = float(np.mean(seg)) if seg.size else 0.0
+            level_targets.append(
+                torch.from_numpy(np.clip(means - tail_ref, -10.0, 10.0))
+            )
+            level_valid[li] = out_len >= chunks * self.min_points_per_chunk
+
         return (
             torch.from_numpy(x),
             torch.from_numpy(mask),
@@ -440,29 +471,90 @@ class TFEventsTrendDataset(Dataset):
             torch.tensor(float(in_len), dtype=torch.float32),
             torch.tensor(float(out_len), dtype=torch.float32),
             torch.from_numpy(target_deltas),
+            *level_targets,
+            torch.from_numpy(level_valid),
         )
 
 
-@torch.no_grad()
-def evaluate(
-    model: TrendPredictor,
-    loader: DataLoader,
-    device: torch.device,
-) -> float:
-    model.eval()
-    total_loss = 0.0
-    for x, mask, last_idx, in_steps, horizon_steps, target_mu in loader:
-        x = x.to(device, non_blocking=True)
-        mask = mask.to(device, non_blocking=True)
-        last_idx = last_idx.to(device, non_blocking=True)
-        in_steps = in_steps.to(device, non_blocking=True)
-        horizon_steps = horizon_steps.to(device, non_blocking=True)
-        target_mu = target_mu.to(device, non_blocking=True)
+def _unpack_batch(batch, device):
+    """Splits a collated batch: inputs, delta target, level targets, mask."""
+    x, mask, last_idx, in_steps, horizon_steps = batch[:5]
+    target_deltas = batch[5]
+    level_targets = list(batch[6:-1])
+    level_valid = batch[-1]
+    move = lambda t: t.to(device, non_blocking=True)
+    return (
+        (move(x), move(mask), move(last_idx), move(in_steps), move(horizon_steps)),
+        move(target_deltas),
+        [move(t) for t in level_targets],
+        move(level_valid),
+    )
 
-        mu, sigma = model(x, mask, last_idx, in_steps, horizon_steps)
-        loss = laplace_nll_loss(mu, sigma, target_mu)
-        total_loss += loss.item()
-    return total_loss / len(loader)
+
+def _centers(n: int, device, dtype) -> torch.Tensor:
+    return (torch.arange(n, device=device, dtype=dtype) + 0.5) / n
+
+
+def combined_loss(encoder, refiner, inputs, target_deltas, level_targets, level_valid):
+    """Encoder Laplace NLL on the 4-chunk deltas + refiner chain L1.
+
+    The refiner chain runs exactly as at inference time: the encoder's own
+    predicted levels are doubled step by step by the same refiner, and each
+    step is supervised on the true levels at that resolution for the
+    samples whose horizon is long enough for that resolution.
+    Returns (total, encoder_nll, per-step MAE or None).
+    """
+    mu, sigma, latent = encoder(*inputs)
+    loss0 = laplace_nll_loss(mu, sigma, target_deltas)
+    values = torch.cumsum(mu, dim=-1)
+    step_losses = []
+    maes: list[float | None] = []
+    for i, target in enumerate(level_targets):
+        n = values.shape[1]
+        pos = _centers(n, values.device, values.dtype).unsqueeze(0).expand_as(values)
+        values = refiner(latent, values, pos)
+        valid = level_valid[:, i]
+        if bool(valid.any()):
+            per_sample = (values - target).abs().mean(dim=-1)
+            step_loss = per_sample[valid].mean()
+            step_losses.append(step_loss)
+            maes.append(float(step_loss.detach()))
+        else:
+            maes.append(None)
+    total = loss0
+    if step_losses:
+        total = total + torch.stack(step_losses).mean()
+    return total, float(loss0.detach()), maes
+
+
+@torch.no_grad()
+def evaluate(encoder, refiner, loader, device):
+    """Returns (combined val loss, encoder NLL, per-step MAE list)."""
+    encoder.eval()
+    refiner.eval()
+    total_sum = 0.0
+    nll_sum = 0.0
+    mae_sum: list[float] = []
+    mae_count: list[int] = []
+    for batch in loader:
+        inputs, target_deltas, level_targets, level_valid = _unpack_batch(batch, device)
+        total, nll0, maes = combined_loss(
+            encoder, refiner, inputs, target_deltas, level_targets, level_valid
+        )
+        total_sum += total.item()
+        nll_sum += nll0
+        if not mae_sum:
+            mae_sum = [0.0] * len(maes)
+            mae_count = [0] * len(maes)
+        for i, v in enumerate(maes):
+            if v is not None:
+                mae_sum[i] += v
+                mae_count[i] += 1
+    mae_avg = [
+        (mae_sum[i] / mae_count[i] if mae_count and mae_count[i] else None)
+        for i in range(len(mae_sum))
+    ]
+    return total_sum / len(loader), nll_sum / len(loader), mae_avg
 
 
 def train(args: argparse.Namespace) -> None:
@@ -496,6 +588,12 @@ def train(args: argparse.Namespace) -> None:
         grouped, val_ratio=args.val_ratio, seed=args.seed
     )
 
+    refine_steps = (
+        args.refine_steps
+        if args.refine_steps is not None
+        else (4 if args.refiner_factor == 2 else 2)
+    )
+
     train_dataset = TFEventsTrendDataset(
         series_list=train_series,
         patch_size=args.patch_size,
@@ -508,6 +606,9 @@ def train(args: argparse.Namespace) -> None:
         deterministic=False,
         augment=True,
         seed=args.seed,
+        refine_steps=refine_steps,
+        refine_factor=args.refiner_factor,
+        min_points_per_chunk=args.min_points_per_chunk,
     )
     val_dataset = TFEventsTrendDataset(
         series_list=val_series,
@@ -521,6 +622,9 @@ def train(args: argparse.Namespace) -> None:
         deterministic=True,
         augment=False,
         seed=args.seed + 10000,
+        refine_steps=refine_steps,
+        refine_factor=args.refiner_factor,
+        min_points_per_chunk=args.min_points_per_chunk,
     )
     train_loader = DataLoader(
         train_dataset,
@@ -550,35 +654,46 @@ def train(args: argparse.Namespace) -> None:
         num_chunks=args.num_chunks,
         dropout=0.1,
     ).to(device)
+    refiner = RefinerModel(
+        latent_dim=128, hidden_dim=args.refiner_hidden, factor=args.refiner_factor
+    ).to(device)
 
-    total_params = sum(p.numel() for p in model.parameters())
-    logger.info("Model initialized. Total parameters: %s", f"{total_params:,}")
+    total_params = sum(p.numel() for p in model.parameters()) + sum(
+        p.numel() for p in refiner.parameters()
+    )
+    logger.info(
+        "Models initialized. Total parameters (encoder + refiner): %s",
+        f"{total_params:,}",
+    )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
+    optimizer = torch.optim.AdamW(
+        list(model.parameters()) + list(refiner.parameters()),
+        lr=args.lr,
+        weight_decay=1e-2,
+    )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
     pt_path = out_dir / "trend_predictor.pt"
     onnx_path = out_dir / "trend_predictor.onnx"
+    refiner_pt_path = out_dir / "trend_refiner.pt"
+    refiner_onnx_path = out_dir / "trend_refiner.onnx"
 
     best_val_loss = float("inf")
     patience_counter = 0
 
     for epoch in range(1, args.epochs + 1):
         model.train()
+        refiner.train()
         running_loss = 0.0
-        for step, (x, mask, last_idx, in_steps, horizon_steps, target_mu) in enumerate(
-            train_loader, start=1
-        ):
-            x = x.to(device, non_blocking=True)
-            mask = mask.to(device, non_blocking=True)
-            last_idx = last_idx.to(device, non_blocking=True)
-            in_steps = in_steps.to(device, non_blocking=True)
-            horizon_steps = horizon_steps.to(device, non_blocking=True)
-            target_mu = target_mu.to(device, non_blocking=True)
+        for step, batch in enumerate(train_loader, start=1):
+            inputs, target_deltas, level_targets, level_valid = _unpack_batch(
+                batch, device
+            )
 
             optimizer.zero_grad(set_to_none=True)
-            mu, sigma = model(x, mask, last_idx, in_steps, horizon_steps)
-            loss = laplace_nll_loss(mu, sigma, target_mu)
+            loss, _, _ = combined_loss(
+                model, refiner, inputs, target_deltas, level_targets, level_valid
+            )
 
             if not torch.isfinite(loss):
                 raise RuntimeError(
@@ -586,30 +701,55 @@ def train(args: argparse.Namespace) -> None:
                 )
 
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(
+                list(model.parameters()) + list(refiner.parameters()), max_norm=1.0
+            )
             optimizer.step()
 
             running_loss += loss.item()
+            if step % 100 == 0 or step == len(train_loader):
+                logger.info(
+                    "Epoch %03d step %d/%d | Train loss (running): %.4f",
+                    epoch,
+                    step,
+                    len(train_loader),
+                    running_loss / step,
+                )
 
         scheduler.step()
         train_loss = running_loss / len(train_loader)
-        val_loss = evaluate(model, val_loader, device)
+        val_loss, val_nll, val_maes = evaluate(model, refiner, val_loader, device)
 
         marker = ""
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience_counter = 0
             torch.save(model.state_dict(), pt_path)
+            torch.save(refiner.state_dict(), refiner_pt_path)
             marker = " *best*"
         else:
             patience_counter += 1
 
+        mae_str = " ".join(
+            f"{chunks}:"
+            + (f"{v:.4f}" if v is not None else "n/a")
+            for chunks, v in zip(
+                [
+                    args.num_chunks * (args.refiner_factor**s)
+                    for s in range(1, refine_steps + 1)
+                ],
+                val_maes,
+            )
+        )
         logger.info(
-            "Epoch %03d/%03d | Train NLL: %.4f | Val NLL: %.4f | LR: %.6f%s",
+            "Epoch %03d/%03d | Train loss: %.4f | Val loss: %.4f "
+            "| Val encoder NLL: %.4f | Val refiner MAE %s | LR: %.6f%s",
             epoch,
             args.epochs,
             train_loss,
             val_loss,
+            val_nll,
+            mae_str,
             scheduler.get_last_lr()[0],
             marker,
         )
@@ -622,14 +762,23 @@ def train(args: argparse.Namespace) -> None:
             )
             break
 
-    # Reload best checkpoint and export to ONNX on CPU
+    # Reload best checkpoints and export both ONNX models on CPU
     logger.info(
-        "Loading best checkpoint (Val NLL: %.4f) from: %s", best_val_loss, pt_path
+        "Loading best checkpoints (Val loss: %.4f) from: %s, %s",
+        best_val_loss,
+        pt_path,
+        refiner_pt_path,
     )
     model.load_state_dict(torch.load(pt_path, map_location="cpu", weights_only=True))
+    refiner.load_state_dict(
+        torch.load(refiner_pt_path, map_location="cpu", weights_only=True)
+    )
     model_cpu = model.to("cpu")
+    refiner_cpu = refiner.to("cpu")
     export_onnx(model_cpu, onnx_path, fixed_seq_len=True)
-    logger.info("Exported ONNX model to: %s", onnx_path)
+    logger.info("Exported encoder ONNX model to: %s", onnx_path)
+    export_refiner_onnx(refiner_cpu, refiner_onnx_path)
+    logger.info("Exported refiner ONNX model to: %s", refiner_onnx_path)
 
 
 def parse_args() -> argparse.Namespace:
@@ -648,6 +797,31 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated substring filter for tags (empty=all)",
     )
     parser.add_argument("--patch-size", type=int, default=64)
+    parser.add_argument(
+        "--refine-steps",
+        type=int,
+        default=None,
+        help="Number of refiner steps to supervise. Default depends "
+        "on --refiner-factor: 2 for factor 4 (4 -> 16 -> 64 "
+        "chunks), 4 for factor 2 (4 -> 8 -> 16 -> 32 -> 64 chunks)",
+    )
+    parser.add_argument("--refiner-hidden", type=int, default=128)
+    parser.add_argument(
+        "--refiner-factor",
+        type=int,
+        choices=[2, 4],
+        default=4,
+        help="Resolution multiplier per refiner step (default 4). "
+        "4 = quadrupling steps (4 -> 16 -> 64); 2 = doubling "
+        "steps (4 -> 8 -> 16 -> 32 -> 64)",
+    )
+    parser.add_argument(
+        "--min-points-per-chunk",
+        type=int,
+        default=2,
+        help="A level is supervised only when the horizon gives each of "
+        "its chunks at least this many points",
+    )
     parser.add_argument("--min-in-steps", type=int, default=16)
     parser.add_argument("--max-patches", type=int, default=160)
     parser.add_argument(

@@ -9,5 +9,6 @@ wheels/
 # Virtual environments
 .venv
 
-# Datasets
+# Datasets and artifacts
 data/
+outputs/
