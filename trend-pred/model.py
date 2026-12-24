@@ -58,13 +58,21 @@ class CausalSelfAttention(nn.Module):
         k = k.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
         v = v.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
-        scores = scores.masked_fill(~attn_mask, -1e4)
-
-        attn = torch.softmax(scores, dim=-1)
-        attn = self.attn_dropout(attn)
-
-        out = torch.matmul(attn, v)
+        if torch.onnx.is_in_onnx_export():
+            # Manual path: this is the exported graph.
+            scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+            scores = scores.masked_fill(~attn_mask, -1e4)
+            attn = torch.softmax(scores, dim=-1)
+            attn = self.attn_dropout(attn)
+            out = torch.matmul(attn, v)
+        else:
+            # attn_mask is the composite (causal & key_valid) | diagonal
+            # bool mask, not purely causal, so is_causal cannot be used.
+            # The diagonal keeps every row non-empty (no NaN).
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask,
+                dropout_p=self.attn_dropout.p if self.training else 0.0,
+            )
         out = out.transpose(1, 2).reshape(bsz, seq_len, d_model)
         return self.resid_dropout(self.out_proj(out))
 
