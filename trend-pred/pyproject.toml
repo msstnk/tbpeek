@@ -1,0 +1,16 @@
+[project]
+name = "trend-pred"
+version = "0.1.0"
+description = "Lightweight time-series trend and volatility prediction model with ONNX export"
+requires-python = ">=3.12"
+dependencies = [
+    "torch==2.15.0",
+    "numpy>=2.5.5",
+    "tensorboard",
+    "onnx",
+    "onnxscript",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
