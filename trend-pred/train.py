@@ -1538,6 +1538,8 @@ def evaluate(
 
 def train(args: argparse.Namespace) -> None:
     set_seed(args.seed)
+    torch.set_float32_matmul_precision("high")
+    torch.backends.cudnn.allow_tf32 = True
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info(
         "Using device: %s (torch=%s, numpy=%s)",
