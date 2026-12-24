@@ -424,8 +424,14 @@ class TrendHead(nn.Module):
         # Residual per-point MLP (weight-shared across points):
         # latent ++ [L_c, L_prev, L_next] ++ [u - 0.5, sin, cos]
         # ++ tail = latent_dim + 3 + 3 + TAIL_LEN inputs.
-        res_in_dim = latent_dim + 3 + 3 + self.TAIL_LEN
-        self.res_in = nn.Linear(res_in_dim, hidden_dim, bias=False)
+        # Split into a shared Linear over the 192 point-constant
+        # features (latent ++ tail, computed once per row) and a
+        # per-point Linear over the 6 varying ones; bias-free, so the
+        # sum equals one Linear over the concatenation.
+        self.res_in_shared = nn.Linear(
+            latent_dim + self.TAIL_LEN, hidden_dim, bias=False
+        )
+        self.res_in_pt = nn.Linear(6, hidden_dim, bias=False)
         self.res_norm = RMSNorm(hidden_dim)
         self.res_swiglu = SwiGLU(hidden_dim, hidden_dim * 2, dropout=0.0)
         self.res_out = nn.Linear(hidden_dim, 1, bias=True)
@@ -473,22 +479,17 @@ class TrendHead(nn.Module):
         # each parent chunk, so the residual cannot move chunk
         # means.
         cop = self.chunk_of_point
-        feats = torch.cat(
+        pt_feats = torch.cat(
             [
-                latent.unsqueeze(1).expand(
-                    bsz, self.NUM_POINTS, self.latent_dim
-                ),
                 levels[:, cop].unsqueeze(-1),
                 levels[:, self.idx_prev_chunk[cop]].unsqueeze(-1),
                 levels[:, self.idx_next_chunk[cop]].unsqueeze(-1),
                 self.pos_feat.unsqueeze(0).expand(bsz, self.NUM_POINTS, 3),
-                tail.unsqueeze(1).expand(
-                    bsz, self.NUM_POINTS, self.TAIL_LEN
-                ),
             ],
             dim=-1,
-        )  # [B, 64, latent_dim + 3 + 3 + TAIL_LEN]
-        h = self.res_in(feats)
+        )  # [B, 64, 6]
+        const = torch.cat([latent, tail], dim=-1)  # [B, latent_dim + TAIL_LEN]
+        h = self.res_in_shared(const).unsqueeze(1) + self.res_in_pt(pt_feats)
         h = self.res_swiglu(self.res_norm(h))
         r = self.res_out(h).squeeze(-1)  # [B, 64]
         r = r.view(bsz, self.NUM_CHUNKS, self.CHUNK_LEN)
