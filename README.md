@@ -1,27 +1,19 @@
 # tbpeak
 
-![tbpeak AI Prediction](docs/ai-prediction.png)
+tbpeek is a smartphone-native, lightweight server I built so I can check TensorBoard scalar logs while I'm out and about.
 
-A mobile-first TensorBoard scalar log viewer built with Python 3.12+ (FastAPI + uvicorn) and a lightweight SPA (no build step) using ECharts 5 via CDN. No TensorFlow required.
+<img src="docs/ai-prediction.png" width="360" alt="tbpeak AI Prediction">
 
 ## Features
 
 - **Mobile-first**: designed for phone browsers first — touch tooltips, collapsible tag groups, sticky controls, and per-card Step / Rel. Time, zoom, and height controls that stay usable on a small screen.
+- **Intuitive UI**: built so you can just touch it and get it — no manual needed.
 - **AI Prediction**: per-tag 🤖 toggle forecasts the Base Run's curve with an ONNX model that runs entirely in the browser. See [AI Prediction](#ai-prediction).
-- **TensorBoard logs, parsed natively in Python**: a pure-Python streaming TFRecord + Event protobuf scalar parser (no TensorFlow dependency) supporting both TF1/PyTorch (`simple_value`) and TF2 (`tensor` 0-D numeric scalars), with CRC32C validation and safe skipping of incomplete trailing records.
-- **Instant warm startup**: a 2-tier SQLite metadata cache plus lazy series loading and multiprocessing indexing — on warm restarts, unchanged files need zero event-file reads at startup, and series are loaded only when requested.
-- **Prefix-grouped collapsible tags**: tags are grouped by `/` prefix (`val/`, `train/`, other prefixes, `Other`) and collapsed by default. Pinned tags appear in the `Pinned` group at the top and also remain in their original prefix group.
+- **Python native**: a pure-Python streaming TFRecord + Event protobuf parser reads the logs — no TensorFlow required.
+- **TensorBoard-style tag grouping**: like TensorBoard, tags are grouped by `/` prefix (`val/`, `train/`, …) and collapsed by default. Favorite tags can be pinned to a group at the top.
 - **Views**: user-defined overlays that plot several tags on one card, with per-tag shared/own Y axes (up to 3) and solid/dashed styles.
-- **Base Run (single) + Global Runs (multi) + per-tag Compare**:
-  - **Base Run**: single primary run (defaults to latest), always drawn on top, used for diffs, outlier protection, and the sticky **Base Range** toggle.
-  - **Global Runs**: multi-select runs displayed across all tags alongside the Base Run.
-  - **Compare `A(tag)`**: per-tag comparison runs.
-- **Sticky chart controls**:
-  - **Hide Outliers**: clips extreme Y-axis outliers while always keeping the Base Run's latest value visible.
-  - **Base Range**: restricts the X axis and Y autoscaling to the Base Run's range.
-  - **EMA slider**: TensorBoard's exact bias-corrected EMA formula with a logarithmic slider mapping.
-- **Mobile X & Y zoom with auto Y-rescaling**: per-card `Zoom` toggle (`X+`, `Y+`, bottom X slider, right-side Y slider). Zooming along X automatically rescales the Y axis to the visible window.
-- **Continuous stitched Relative Time**: per-chart `Step` / `Rel. Time` toggle that interpolates gaps between split `events.out.tfevents.*` files using each tag's average within-file interval.
+- **Run Selection**: a **Base Run** (the primary run everything is anchored to), **Global Runs** (shown across all tags), and per-tag **Compare** runs you can add tag by tag.
+- **Continuous Relative Time**: unlike the original TensorBoard, Rel. Time does not honor each event's wall time — the axis is stitched from the series' own pace, so a run that was stopped and resumed still reads as one continuous curve.
 
 ## Requirements
 
@@ -81,4 +73,4 @@ Planned work, in no particular order:
 
 - **Object-oriented restructuring**: the frontend is a single IIFE in `app/static/app.js`; split it into classes/modules per concern (cards, charts, state, forecast).
 - **Code refactoring**: reduce duplication between the tag-card, view-card, and detail-chart render paths, which currently implement axis scaling and tooltips separately.
-- **Tests**: grow the suite beyond the current backend tests — frontend logic (forecast preprocessing, axis scaling) is currently verified ad hoc and should get permanent unit tests.
+- **Tests**: grow the suite beyond the current backend tests — frontend logic (forecast preprocessing, axis scaling) is currently verified ad hoc and should get permanent unit tests, and restructure components around dependency injection so they can be tested in isolation.
