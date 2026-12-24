@@ -1,53 +1,48 @@
 # tbpeak
 
-A mobile-first TensorBoard scalar log viewer built with Python 3.12+ (FastAPI + uvicorn) and a single-file SPA using ECharts 5 via CDN.
+![tbpeak AI Prediction](docs/ai-prediction.png)
+
+A mobile-first TensorBoard scalar log viewer built with Python 3.12+ (FastAPI + uvicorn) and a lightweight SPA (no build step) using ECharts 5 via CDN. No TensorFlow required.
 
 ## Features
 
-- **Zero TensorFlow Dependency**: Pure-Python streaming TFRecord + Event protobuf scalar parser supporting both TF1/PyTorch (`simple_value`) and TF2 (`tensor` 0-D numeric scalars) with CRC32C validation and safe skipping of incomplete trailing records.
-- **Instant Warm Startup (2-Tier SQLite Metadata Cache + Lazy Series Loading + Multiprocessing)**:
-  - Stores `(run, filename, size, mtime_ns, max_wall_time, max_step, tags)` in a lightweight SQLite index (`meta_index.sqlite`) outside `logdir`. On warm restarts, unchanged files require **zero event-file reads and zero series decompression** at startup.
-  - New or modified files are indexed in parallel via `ProcessPoolExecutor`.
-  - Full time-series points for a run are loaded lazily on demand only when `/api/series` requests that run.
-- **Prefix-Grouped Collapsible Tags**: Tags are grouped by `/` prefix (`val/`, `train/`, other prefixes, `Other`) and collapsed by default. Pinned tags appear in the `Pinned` group at the top **and also remain in their original prefix group**.
-- **Base Run (Single) + Global Runs (Multi) + Per-Tag Compare**:
-  - **Base Run**: Single primary run (defaults to latest run), always drawn on top (`z=20`), used for diffs, outlier protection, and the sticky **Base Range** toggle.
-  - **Global Runs**: Multi-select runs displayed across all tags alongside the Base Run.
-  - **Compare `A(tag)`**: Per-tag comparison runs.
-- **Sticky Chart Controls**:
-  - **Hide Outliers**: Clips extreme Y-axis outliers while always keeping the Base Run's latest value visible.
-  - **Base Range**: Restricts X-axis and Y-autoscaling to the Base Run's range.
-  - **EMA Slider**: Uses TensorBoard's exact bias-corrected EMA formula with a logarithmic slider mapping.
-- **Mobile X & Y Zoom with Auto Y-Rescaling**: Per-card `Zoom` toggle (`X+`, `Y+`, `1:1`, bottom X slider, and right-side Y slider). Zooming along X automatically rescales the Y-axis to the min/max of the visible X window.
-- **Continuous Stitched Relative Time**: Per-chart `Step` / `Rel. Time` toggle that interpolates gaps between split `events.out.tfevents.*` files using each tag's average within-file interval.
-- **AI Prediction**: Per-tag 🤖 toggle overlays an in-browser ONNX forecast of the Base Run — the next 25% of the series as four chunk means with a ±2σ band — with a power-law fit as fallback. See [AI Prediction](#ai-prediction).
+- **Mobile-first**: designed for phone browsers first — touch tooltips, collapsible tag groups, sticky controls, and per-card Step / Rel. Time, zoom, and height controls that stay usable on a small screen.
+- **AI Prediction**: per-tag 🤖 toggle forecasts the Base Run's curve with an ONNX model that runs entirely in the browser. See [AI Prediction](#ai-prediction).
+- **TensorBoard logs, parsed natively in Python**: a pure-Python streaming TFRecord + Event protobuf scalar parser (no TensorFlow dependency) supporting both TF1/PyTorch (`simple_value`) and TF2 (`tensor` 0-D numeric scalars), with CRC32C validation and safe skipping of incomplete trailing records.
+- **Instant warm startup**: a 2-tier SQLite metadata cache plus lazy series loading and multiprocessing indexing — on warm restarts, unchanged files need zero event-file reads at startup, and series are loaded only when requested.
+- **Prefix-grouped collapsible tags**: tags are grouped by `/` prefix (`val/`, `train/`, other prefixes, `Other`) and collapsed by default. Pinned tags appear in the `Pinned` group at the top and also remain in their original prefix group.
+- **Views**: user-defined overlays that plot several tags on one card, with per-tag shared/own Y axes (up to 3) and solid/dashed styles.
+- **Base Run (single) + Global Runs (multi) + per-tag Compare**:
+  - **Base Run**: single primary run (defaults to latest), always drawn on top, used for diffs, outlier protection, and the sticky **Base Range** toggle.
+  - **Global Runs**: multi-select runs displayed across all tags alongside the Base Run.
+  - **Compare `A(tag)`**: per-tag comparison runs.
+- **Sticky chart controls**:
+  - **Hide Outliers**: clips extreme Y-axis outliers while always keeping the Base Run's latest value visible.
+  - **Base Range**: restricts the X axis and Y autoscaling to the Base Run's range.
+  - **EMA slider**: TensorBoard's exact bias-corrected EMA formula with a logarithmic slider mapping.
+- **Mobile X & Y zoom with auto Y-rescaling**: per-card `Zoom` toggle (`X+`, `Y+`, bottom X slider, right-side Y slider). Zooming along X automatically rescales the Y axis to the visible window.
+- **Continuous stitched Relative Time**: per-chart `Step` / `Rel. Time` toggle that interpolates gaps between split `events.out.tfevents.*` files using each tag's average within-file interval.
 
-## AI Prediction
+## Requirements
 
-![AI Prediction](docs/ai-prediction.png)
+- Python 3.12+
+- A directory tree of TensorBoard event files (`events.out.tfevents.*`) to serve
+- For AI Prediction: a modern browser with WebAssembly (the model runs client-side via onnxruntime-web from CDN)
 
-The 🤖 toggle on a tag card predicts where the Base Run's curve goes next. Inference runs entirely in the browser (onnxruntime-web, WebAssembly) against `app/assets/trend_predictor.onnx`, a small Transformer trained on historical TensorBoard scalar curves. It reads the run's raw points (no EMA, no downsampling), forecasts the next 25% of the series as four chunk means, and draws them as a dashed line with a ±2σ band. If the model cannot be loaded, a power-law fit is drawn instead. Predictions apply to the Base Run only and are not shown in Views.
+## Usage
 
-The training code for the model lives in [`trend-pred/`](trend-pred/) (`train.py`, `model.py`).
-
-## Setup (Python 3.12+)
-
-```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-# Optional: pip install numba
-```
-
-Or with `uv`:
+With `uv`:
 
 ```bash
 uv run python -m app --logdir /path/to/logdir --port 8000 --host 0.0.0.0
 ```
 
-## Usage
+Or with pip:
 
 ```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 python -m app --logdir /path/to/logdir --port 8000 --host 0.0.0.0
 ```
 
@@ -60,6 +55,10 @@ python -m app --logdir /path/to/logdir --port 8000 --host 0.0.0.0
 | `--cache-dir` | No | `~/.cache/tb_mobile_viewer/<hash>` | Custom persistent disk cache directory (outside `logdir`) |
 | `--no-cache` | No | `false` | Disable persistent disk cache |
 
+## AI Prediction
+
+The 🤖 toggle on a tag card predicts where the Base Run's curve goes next: the next 25% of the series as four chunk means, drawn as a dashed line with a ±2σ band, with a power-law fit as fallback when the model cannot be loaded. Inference is client-side only; the server supplies raw points through `POST /api/raw-series`. The model file is `app/assets/trend_predictor.onnx`, and its training code lives in [`trend-pred/`](trend-pred/) — see [trend-pred/README.md](trend-pred/README.md) for the model, data pipeline, and training details.
+
 ## Security & Authentication
 
 - This application has **no built-in authentication or authorization**.
@@ -71,3 +70,15 @@ python -m app --logdir /path/to/logdir --port 8000 --host 0.0.0.0
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).
+
+## Notes
+
+Planned work, in no particular order:
+
+- **Object-oriented restructuring**: the frontend is a single IIFE in `app/static/app.js`; split it into classes/modules per concern (cards, charts, state, forecast).
+- **Code refactoring**: reduce duplication between the tag-card, view-card, and detail-chart render paths, which currently implement axis scaling and tooltips separately.
+- **Tests**: grow the suite beyond the current backend tests — frontend logic (forecast preprocessing, axis scaling) is currently verified ad hoc and should get permanent unit tests.
