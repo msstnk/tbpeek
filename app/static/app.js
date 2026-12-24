@@ -78,6 +78,9 @@
     cardYZoom: new Map(),       // cardKey -> {start: 0..100, end: 0..100}
     seriesCache: new Map(),     // `${run}\0${tag}` -> [[step, value, wall_time, rel_time], ...]
     legendHidden: new Map(),    // tag -> Set(run)
+    forecastTags: new Set(),    // tag -> Base forecast line visible
+    forecastCache: new Map(),   // seriesKey -> {status, lastStep, chunks}
+    forecastInFlight: new Set(),
     cardHeightScale: new Map(), // tag -> 1 | 1.5 | 2
     visibleCards: new Map(),    // cardKey -> tag
     views: [],                  // [{id, name, tags:[], ownAxes:[], dashedTags:[]}]
@@ -212,6 +215,27 @@
     return Number(val.toPrecision(5)).toString();
   }
 
+  // Legend "Latest" value: 3 significant digits (e.g. 0.662, 1.24)
+  function formatLatestValue(val) {
+    if (val === null || val === undefined || !Number.isFinite(val)) return "—";
+    const abs = Math.abs(val);
+    if (abs === 0) return "0";
+    if (abs >= 1e5 || abs < 1e-3) return val.toExponential(2);
+    return Number(val.toPrecision(3)).toString();
+  }
+
+  // Elapsed label next to Latest: 36h at 10h and over, 9h32m below 10h,
+  // 45m under an hour
+  function formatElapsedHm(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "—";
+    const totalMin = Math.floor(sec / 60);
+    const h = Math.floor(totalMin / 60);
+    const m = totalMin % 60;
+    if (h >= 10) return `${h}h`;
+    if (h >= 1) return `${h}h${String(m).padStart(2, "0")}m`;
+    return `${m}m`;
+  }
+
   function formatStep(step) {
     if (step === null || step === undefined) return "—";
     return Number(step).toLocaleString("en-US");
@@ -237,17 +261,23 @@
     return `${Math.round(sec)}s`;
   }
 
-  // Axis scale whose ticks land on multiples of `base` (rel mode: 600s, or 60s
-  // when the span is under 1h). Interval is a power-of-two multiple of base,
-  // targeting at most ~8 ticks.
+  // Axis scale for rel mode. The interval comes from a clock-nice
+  // ladder (1m to 7d), at most ~8 ticks, so tick labels land on round
+  // times. The max is the data end plus a 1% pad, NOT rounded up to
+  // the next tick: the old power-of-two interval plus ceil pushed a
+  // 159k s span's axis end to 192k s, leaving a long empty stretch.
+  const REL_INTERVAL_LADDER = [60, 120, 300, 600, 900, 1200, 1800, 3600, 5400, 7200, 10800, 14400, 21600, 28800, 43200, 64800, 86400, 129600, 172800, 259200, 604800];
   function alignedAxisScale(xMin, xMax, base) {
     if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || xMax <= xMin || !(base > 0)) return null;
     const span = xMax - xMin;
-    let interval = base;
+    let interval = REL_INTERVAL_LADDER[REL_INTERVAL_LADDER.length - 1];
+    for (const cand of REL_INTERVAL_LADDER) {
+      if (cand >= base && span / cand <= 8) { interval = cand; break; }
+    }
     while (span / interval > 8) interval *= 2;
     return {
       min: Math.floor(xMin / interval) * interval,
-      max: Math.ceil(xMax / interval) * interval,
+      max: xMax + span * 0.01,
       interval
     };
   }
@@ -678,6 +708,7 @@
     if (state.expandedGroups.size > 0) v.g = Array.from(state.expandedGroups);
     if (state.collapsedTags.size > 0) v.c = Array.from(state.collapsedTags);
     if (state.legendExpanded.size > 0) v.l = Array.from(state.legendExpanded);
+    if (state.forecastTags.size > 0) v.f = Array.from(state.forecastTags);
     if (Object.keys(h).length > 0) v.h = h;
     const hs = {};
     for (const [t, val] of state.cardHeightScale.entries()) {
@@ -737,6 +768,7 @@
       tagFilter: state.tagFilter,
       views: state.views,
       colorOverrides: colorOverridesObj,
+      forecastTags: Array.from(state.forecastTags),
       legendExpanded: Array.from(state.legendExpanded),
       collapsedTags: Array.from(state.collapsedTags),
       expandedGroups: Array.from(state.expandedGroups),
@@ -816,6 +848,7 @@
           if (Array.isArray(v.g)) raw.expandedGroups = v.g;
           if (Array.isArray(v.c)) raw.collapsedTags = v.c;
           if (Array.isArray(v.l)) raw.legendExpanded = v.l;
+          if (Array.isArray(v.f)) raw.forecastTags = v.f;
           if (v.h && typeof v.h === "object") raw.legendHidden = v.h;
           if (v.col && typeof v.col === "object") raw.colorOverrides = v.col;
           if (v.hs && typeof v.hs === "object") raw.heightScales = v.hs;
@@ -905,6 +938,7 @@
         if (valid.length > 0) state.viewHidden.set(vid, new Set(valid));
       }
     }
+    state.forecastTags = new Set(raw && Array.isArray(raw.forecastTags) ? raw.forecastTags.filter(t => validTags.has(t)) : []);
     state.legendExpanded = new Set(raw && Array.isArray(raw.legendExpanded) ? raw.legendExpanded.filter(t => validTags.has(t)) : []);
     state.collapsedTags = new Set(raw && Array.isArray(raw.collapsedTags) ? raw.collapsedTags.filter(t => validTags.has(t)) : []);
     const validGroups = new Set(buildGroupedTags().map(g => g.id));
@@ -1098,6 +1132,7 @@
     const xMode = state.cardXMode.get(tag) || "step";
     const collapsed = state.collapsedTags.has(tag);
     const legendVisible = state.legendExpanded.has(tag);
+    const forecastOn = state.forecastTags.has(tag);
     const hScale = state.cardHeightScale.get(tag) || 1;
     const pinActive = state.pinned.has(tag);
     for (const card of document.querySelectorAll(".tag-card")) {
@@ -1108,6 +1143,8 @@
       if (collapseBtn) collapseBtn.textContent = collapsed ? "▶" : "▼";
       const legendBtn = card.querySelector(".legend-toggle-btn");
       if (legendBtn) legendBtn.classList.toggle("active", legendVisible);
+      const forecastBtn = card.querySelector(".forecast-btn");
+      if (forecastBtn) forecastBtn.classList.toggle("active", forecastOn);
       const wrap = card.querySelector(".latest-table-wrap");
       if (wrap) wrap.classList.toggle("legend-wrap-hidden", !legendVisible);
       const heightBtn = card.querySelector(".height-btn");
@@ -1161,6 +1198,7 @@
     const xMode = state.cardXMode.get(tag) || "step";
     const zoomOn = state.cardZoomActive.has(cardKey);
     const legendVisible = state.legendExpanded.has(tag);
+    const forecastOn = state.forecastTags.has(tag);
     const hScale = state.cardHeightScale.get(tag) || 1;
 
     // #10: ↑/↓ buttons only in Pinned group
@@ -1181,6 +1219,7 @@
         <button type="button" class="icon-btn collapse-btn" aria-label="Collapse card" title="Collapse">${isCollapsed ? "▶" : "▼"}</button>
         <div class="tag-title"></div>
         <div class="card-header-actions">
+          <button type="button" class="icon-btn forecast-btn${forecastOn ? " active" : ""}" aria-label="Toggle forecast" title="Forecast (Base)">🤖</button>
           <button type="button" class="icon-btn legend-toggle-btn${legendVisible ? " active" : ""}" aria-label="Toggle legend" title="Toggle legend">≡</button>
           ${pinnedMoveHtml}
           <button type="button" class="icon-btn pin-btn ${pinActive ? "active" : ""}" aria-label="Pin tag" title="Pin tag">📌</button>
@@ -1220,7 +1259,9 @@
       <div class="chart-container ${zoomOn ? "zoom-active" : ""}"></div>
     `;
 
-    card.querySelector(".tag-title").textContent = tag;
+    const titleEl = card.querySelector(".tag-title");
+    titleEl.innerHTML = escapeHtml(tag).replace(/\//g, "/<wbr>");
+    titleEl.title = tag;
 
     // #9: collapse/expand toggle
     card.querySelector(".collapse-btn").addEventListener("click", () => {
@@ -1245,6 +1286,14 @@
       else state.legendExpanded.add(tag);
       syncTagCardHeaders(tag);
       saveState();
+    });
+
+    card.querySelector(".forecast-btn").addEventListener("click", () => {
+      if (state.forecastTags.has(tag)) state.forecastTags.delete(tag);
+      else state.forecastTags.add(tag);
+      saveState();
+      renderAllCardsForTag(tag);
+      syncTagCardHeaders(tag);
     });
 
     // #1: row click to toggle run visibility (event delegation on tbody)
@@ -1479,6 +1528,195 @@
     if (resetBtn) resetBtn.disabled = addedCount === 0;
   }
 
+  // Client-side trend forecast with the trend-pred ONNX model
+  // (onnxruntime-web, WASM). Preprocessing and chunk restoration port
+  // trend-pred's TFEventsTrendDataset exactly: instance normalization
+  // over the input window only, diff channel, right padding to 160
+  // patches of 64, chunk-mean deltas from the tail mean restored by
+  // cumulative sum. The session loads lazily, once per page.
+  const TREND_PATCH = 64;
+  const TREND_MAX_PATCHES = 160;
+  const TREND_CHUNKS = 4;
+  const TREND_MAX_POINTS = 10240;
+  const TREND_MIN_POINTS = 20;
+  const TREND_BAND_K = 2; // band half-width in Laplace scales (~86% coverage)
+  let trendSessionPromise = null;
+
+  function getTrendSession() {
+    if (!trendSessionPromise) {
+      trendSessionPromise = (async () => {
+        if (typeof ort === "undefined") throw new Error("onnxruntime-web not loaded");
+        ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
+        return await ort.InferenceSession.create("/trend_predictor.onnx", { executionProviders: ["wasm"] });
+      })();
+      trendSessionPromise.catch(() => {}); // failure stays cached; power law covers it
+    }
+    return trendSessionPromise;
+  }
+
+  function trendBuildInput(values, horizon) {
+    const n = values.length;
+    let sum = 0;
+    for (const v of values) sum += v;
+    const mean = sum / n;
+    let sq = 0;
+    for (const v of values) sq += (v - mean) * (v - mean);
+    const std = Math.max(Math.sqrt(sq / n), Math.abs(mean) * 1e-3, 1e-4);
+    const norm = new Float64Array(n);
+    for (let i = 0; i < n; i++) norm[i] = Math.min(10, Math.max(-10, (values[i] - mean) / std));
+    const x = new Float32Array(TREND_MAX_PATCHES * TREND_PATCH * 3);
+    for (let i = 0; i < n; i++) {
+      x[i * 3] = norm[i];
+      const d = i === 0 ? 0 : norm[i] - norm[i - 1];
+      x[i * 3 + 1] = Math.min(10, Math.max(-10, d));
+      x[i * 3 + 2] = 1;
+    }
+    const numPatches = Math.ceil(n / TREND_PATCH);
+    const mask = new Uint8Array(TREND_MAX_PATCHES);
+    for (let p = 0; p < numPatches; p++) mask[p] = 1;
+    return { x, mask, numPatches, mean, std, norm };
+  }
+
+  function trendRestoreChunks(mu, sigma, norm, mean, std, horizon) {
+    const n = norm.length;
+    const tailK = Math.max(1, Math.min(n, Math.max(1, Math.floor(horizon / (TREND_CHUNKS * 2)))));
+    let acc = 0;
+    for (let i = n - tailK; i < n; i++) acc += norm[i];
+    acc /= tailK;
+    const levels = [], lows = [], highs = [];
+    for (let c = 0; c < TREND_CHUNKS; c++) {
+      acc += mu[c];
+      const level = mean + std * acc;
+      const band = sigma[c] * std * TREND_BAND_K;
+      levels.push(level);
+      lows.push(level - band);
+      highs.push(level + band);
+    }
+    return { levels, lows, highs };
+  }
+
+  // Chunk centers sit at fractional point indices n + (c + 0.5) *
+  // horizon / 4; converted to step / rel with the tail's mean interval.
+  function trendComputeChunks(points, mu, sigma) {
+    const pts = points.slice(-TREND_MAX_POINTS);
+    const n = pts.length;
+    const horizon = Math.max(1, Math.floor(n * 0.25));
+    const built = trendBuildInput(pts.map(p => p[1]), horizon);
+    const { levels, lows, highs } = trendRestoreChunks(mu, sigma, built.norm, built.mean, built.std, horizon);
+    const tailStart = Math.max(0, n - 257);
+    let stepInt = 1, relInt = 0, cnt = 0, sSum = 0, rSum = 0;
+    for (let i = tailStart + 1; i < n; i++) {
+      sSum += pts[i][0] - pts[i - 1][0];
+      rSum += pts[i][3] - pts[i - 1][3];
+      cnt++;
+    }
+    if (cnt > 0) { stepInt = sSum / cnt; relInt = rSum / cnt; }
+    const chunks = [];
+    for (let c = 0; c < TREND_CHUNKS; c++) {
+      const ahead = n + (c + 0.5) * horizon / TREND_CHUNKS - (n - 1);
+      chunks.push({
+        step: pts[n - 1][0] + ahead * stepInt,
+        rel: pts[n - 1][3] + ahead * relInt,
+        value: levels[c],
+        low: lows[c],
+        high: highs[c]
+      });
+    }
+    return chunks;
+  }
+
+  async function trendRunInference(points) {
+    const pts = points.slice(-TREND_MAX_POINTS);
+    if (pts.length < TREND_MIN_POINTS) throw new Error("not enough points for a forecast");
+    const horizon = Math.max(1, Math.floor(pts.length * 0.25));
+    const built = trendBuildInput(pts.map(p => p[1]), horizon);
+    const session = await getTrendSession();
+    const feeds = {
+      x: new ort.Tensor("float32", built.x, [1, TREND_MAX_PATCHES, TREND_PATCH, 3]),
+      mask: new ort.Tensor("bool", built.mask, [1, TREND_MAX_PATCHES]),
+      last_idx: new ort.Tensor("int64", BigInt64Array.from([BigInt(built.numPatches - 1)]), [1]),
+      in_steps: new ort.Tensor("float32", Float32Array.from([pts.length]), [1]),
+      horizon_steps: new ort.Tensor("float32", Float32Array.from([horizon]), [1])
+    };
+    const out = await session.run(feeds);
+    return trendComputeChunks(points, Array.from(out.mu.data), Array.from(out.sigma.data));
+  }
+
+  // ONNX forecast: fetch the raw series, infer in the browser. Cached
+  // per (run, tag); the caller refetches when the base series' last
+  // step moves on. Failures are cached as an error entry so the
+  // power-law fallback shows without refetch spam.
+  function fetchForecast(run, tag, lastStep) {
+    const key = seriesKey(run, tag);
+    if (state.forecastInFlight.has(key)) return;
+    state.forecastInFlight.add(key);
+    (async () => {
+      try {
+        const res = await fetch("/api/raw-series", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ run, tag })
+        });
+        if (!res.ok) throw new Error(`raw-series ${res.status}`);
+        const body = await res.json();
+        const chunks = await trendRunInference(body.points);
+        state.forecastCache.set(key, { status: "ok", lastStep, chunks });
+      } catch (e) {
+        state.forecastCache.set(key, { status: "error", lastStep, chunks: null });
+      } finally {
+        state.forecastInFlight.delete(key);
+        renderAllCardsForTag(tag);
+      }
+    })();
+  }
+
+  // Power-law forecast of a plotted series: fit y = a + b * u^-c with
+  // u = x / lastX over the latter half of the points (c by grid search,
+  // a and b by linear least squares for each c), then anchor the curve at
+  // the actual last point so it connects regardless of fit bias. Points
+  // run from the last point to +25% of the span. Null when it cannot fit.
+  function computeForecastPoints(data) {
+    if (!data || data.length < 20) return null;
+    const firstX = data[0][0];
+    const lastPt = data[data.length - 1];
+    const lastX = lastPt[0];
+    if (!(lastX > firstX) || !(lastX > 0)) return null;
+    const midX = firstX + (lastX - firstX) / 2;
+    const fit = data.filter(d => d[0] >= midX && Number.isFinite(d[1]));
+    if (fit.length < 10) return null;
+    let bestFit = null;
+    for (let ci = 0; ci <= 60; ci++) {
+      const c = 0.05 * Math.pow(60, ci / 60); // 0.05 .. 3.0, geometric
+      let n = 0, st = 0, sy = 0, stt = 0, sty = 0;
+      for (const d of fit) {
+        const t = Math.pow(d[0] / lastX, -c);
+        n++; st += t; sy += d[1]; stt += t * t; sty += t * d[1];
+      }
+      const denom = n * stt - st * st;
+      if (Math.abs(denom) < 1e-12) continue;
+      const b = (n * sty - st * sy) / denom;
+      const a = (sy - b * st) / n;
+      let sse = 0;
+      for (const d of fit) {
+        const e = a + b * Math.pow(d[0] / lastX, -c) - d[1];
+        sse += e * e;
+      }
+      if (!bestFit || sse < bestFit.sse) bestFit = { a, b, c, sse };
+    }
+    if (!bestFit) return null;
+    const offset = lastPt[1] - (bestFit.a + bestFit.b); // u = 1 at lastX
+    const xEnd = lastX + 0.25 * (lastX - firstX);
+    const points = [[lastX, lastPt[1]]];
+    const N = 24;
+    for (let i = 1; i <= N; i++) {
+      const x = lastX + (xEnd - lastX) * (i / N);
+      const y = bestFit.a + bestFit.b * Math.pow(x / lastX, -bestFit.c) + offset;
+      if (!Number.isFinite(y)) return null;
+      points.push([x, y]);
+    }
+    return { points };
+  }
+
   function renderTagCardContent(cardKey, tag) {
     const card = dom.cardList.querySelector(`.tag-card[data-card-key="${CSS.escape(cardKey)}"]`);
     if (!card) return;
@@ -1508,7 +1746,7 @@
       if (pts && pts.length > 0) {
         const last = pts[pts.length - 1];
         stepStr = formatStep(last[0]);
-        valStr = formatNumber(last[1]);
+        valStr = `${formatLatestValue(last[1])} @ ${formatElapsedHm(last[3])}`;
         if (baseLastStep !== null) {
           const v = nearestPointValue(pts, baseLastStep, 0);
           stepAtBaseStr = v !== null ? formatNumber(v) : "—";
@@ -1706,11 +1944,44 @@
     const effXMin = clipXMin !== null ? clipXMin : (Number.isFinite(globalXMin) ? globalXMin : null);
     const effXMax = clipXMax !== null ? clipXMax : (Number.isFinite(globalXMax) ? globalXMax : null);
 
+    // Forecast (per-tag toggle, Base only), computed before the axis scale
+    // so the axis range can extend to cover it. The ONNX result is drawn
+    // when available; the power-law fit is the fallback (and what shows
+    // while the ONNX request is in flight).
+    let forecast = null;
+    let forecastBand = null;
+    if (state.forecastTags.has(tag) && baseRun && !hiddenSet.has(baseRun)) {
+      const baseEntry = seriesListForBounds.find(s => s.run === baseRun);
+      if (baseEntry && baseEntry.data.length > 0) {
+        const baseLast = baseEntry.data[baseEntry.data.length - 1];
+        const fKey = seriesKey(baseRun, tag);
+        const fEntry = state.forecastCache.get(fKey);
+        if (!fEntry || fEntry.lastStep !== baseLast[2]) fetchForecast(baseRun, tag, baseLast[2]);
+        if (fEntry && fEntry.status === "ok" && fEntry.chunks && fEntry.chunks.length > 0) {
+          const xk = xMode === "rel" ? "rel" : "step";
+          const pts = [[baseLast[0], baseLast[1]]];
+          const lo = [[baseLast[0], baseLast[1]]];
+          const hiAbs = [[baseLast[0], baseLast[1]]];
+          for (const ch of fEntry.chunks) {
+            pts.push([ch[xk], ch.value]);
+            lo.push([ch[xk], ch.low]);
+            hiAbs.push([ch[xk], ch.high]);
+          }
+          forecast = { points: pts };
+          forecastBand = { lo, hiAbs };
+        } else {
+          forecast = computeForecastPoints(baseEntry.data);
+        }
+      }
+    }
+    const fcEnd = forecast ? forecast.points[forecast.points.length - 1][0] : null;
+
     // Rel mode: align X ticks to 10m boundaries (1m when the span is under 1h)
     let relAxisScale = null;
     if (xMode === "rel") {
       const axMin = clipXMin !== null ? clipXMin : effXMin;
-      const axMax = clipXMax !== null ? clipXMax : effXMax;
+      let axMax = clipXMax !== null ? clipXMax : effXMax;
+      if (fcEnd !== null && Number.isFinite(axMax)) axMax = Math.max(axMax, fcEnd);
       if (Number.isFinite(axMin) && Number.isFinite(axMax) && axMax > axMin) {
         relAxisScale = alignedAxisScale(axMin, axMax, (axMax - axMin) < 3600 ? 60 : 600);
       }
@@ -1735,6 +2006,58 @@
       baseLastStep,
       baseLastRel
     });
+
+    if (forecast && forecastBand) {
+      const fcColor = runColor(baseRun);
+      const bandLo = forecastBand.lo;
+      const bandHi = forecastBand.hiAbs;
+      series.push({
+        name: `${baseRun} (forecast band)`,
+        type: "custom",
+        z: runZIndex(baseRun) - 1,
+        silent: true,
+        data: bandLo,
+        renderItem: (params, api) => {
+          if (params.dataIndex !== 0) return null;
+          const poly = [];
+          for (const p of bandLo) poly.push(api.coord(p));
+          for (let i = bandHi.length - 1; i >= 0; i--) poly.push(api.coord(bandHi[i]));
+          const cs = params.coordSys;
+          return {
+            type: "group",
+            clipPath: { type: "rect", shape: { x: cs.x, y: cs.y, width: cs.width, height: cs.height } },
+            children: [{ type: "polygon", shape: { points: poly }, style: { fill: fcColor, opacity: 0.22 } }]
+          };
+        },
+        emphasis: { disabled: true }
+      });
+      for (const edge of [bandLo, bandHi]) {
+        series.push({
+          name: `${baseRun} (forecast band)`,
+          type: "line",
+          z: runZIndex(baseRun) - 1,
+          showSymbol: false, silent: true, smooth: false,
+          lineStyle: { width: 1, color: fcColor, opacity: 0.55 },
+          itemStyle: { color: fcColor },
+          emphasis: { focus: "none" },
+          data: edge
+        });
+      }
+    }
+    if (forecast) {
+      series.push({
+        name: `${baseRun} (forecast)`,
+        type: "line",
+        z: runZIndex(baseRun),
+        showSymbol: false,
+        silent: true,
+        smooth: false,
+        lineStyle: { width: 1.5, type: "dashed", color: runColor(baseRun), opacity: 0.85 },
+        itemStyle: { color: runColor(baseRun) },
+        emphasis: { focus: "none" },
+        data: forecast.points
+      });
+    }
 
     const dataZoom = zoomActive
       ? [
@@ -1784,7 +2107,7 @@
           type: "value",
           scale: true,
           min: relAxisScale ? relAxisScale.min : (clipXMin !== null ? clipXMin : undefined),
-          max: relAxisScale ? relAxisScale.max : (clipXMax !== null ? clipXMax : undefined),
+          max: relAxisScale ? relAxisScale.max : (clipXMax !== null ? (fcEnd !== null ? Math.max(clipXMax, fcEnd) : clipXMax) : undefined),
           interval: relAxisScale ? relAxisScale.interval : undefined,
           axisLabel: {
             color: axisColor, fontSize: 10, fontFamily: "monospace",
@@ -1816,7 +2139,7 @@
       if (!params.axesInfo || params.axesInfo.length === 0) return;
       const axisX = params.axesInfo[0].value;
       const updates = series
-        .filter(s => s.data && s.data.length > 0 && !s.name.endsWith(" (raw)"))
+        .filter(s => s.data && s.data.length > 0 && !s.name.endsWith(" (raw)") && !s.name.includes(" (forecast"))
         .map(s => {
           const best = s.data[nearestPointIndex(s.data, axisX, 0)];
           return { id: `hl_${s.name}`, data: [[best[0], best[1]]] };
@@ -1831,7 +2154,7 @@
     });
     chart.off("globalout");
     chart.on("globalout", () => {
-      chart.setOption({ series: series.filter(s => !s.name.endsWith(" (raw)")).map(s => ({ id: `hl_${s.name}`, data: [] })) });
+      chart.setOption({ series: series.filter(s => !s.name.endsWith(" (raw)") && !s.name.includes(" (forecast")).map(s => ({ id: `hl_${s.name}`, data: [] })) });
       restoreTooltipOnLeave(chart);
       hideTouchTip();
     });
@@ -2257,7 +2580,7 @@
           if (pts && pts.length > 0) {
             const last = pts[pts.length - 1];
             stepStr = formatStep(last[0]);
-            valStr = formatNumber(last[1]);
+            valStr = `${formatLatestValue(last[1])} @ ${formatElapsedHm(last[3])}`;
             if (e.baseLastStep !== null) {
               const v = nearestPointValue(pts, e.baseLastStep, 0);
               stepAtBaseStr = v !== null ? formatNumber(v) : "—";

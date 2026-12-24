@@ -745,6 +745,16 @@ class LogStore:
                 )
             return results
 
+    def get_raw_points(self, run_name: str, tag: str) -> list:
+        """Full raw (step, value, wall_time, rel_time) points, no LTTB."""
+        with self._lock:
+            self.refresh()
+            run_state = self._runs.get(run_name)
+            if run_state is None:
+                return []
+            self._ensure_run_series_loaded(run_state)
+            return list(run_state.series_cache.get(tag, []))
+
     def get_health(self) -> dict:
         with self._lock:
             self.refresh()

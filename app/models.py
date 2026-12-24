@@ -44,6 +44,19 @@ class SeriesItemResponse(BaseModel):
     downsampled: bool
 
 
+class RawSeriesRequest(BaseModel):
+    run: str
+    tag: str
+
+
+class RawSeriesResponse(BaseModel):
+    run: str
+    tag: str
+    # [step, value, wall_time, rel_time], raw (no LTTB), tail-capped
+    points: list[tuple[int, float, float, float]]
+    total_points: int
+
+
 class HealthResponse(BaseModel):
     status: str
     run_count: int

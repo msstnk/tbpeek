@@ -20,6 +20,15 @@ A mobile-first TensorBoard scalar log viewer built with Python 3.12+ (FastAPI + 
   - **EMA Slider**: Uses TensorBoard's exact bias-corrected EMA formula with a logarithmic slider mapping.
 - **Mobile X & Y Zoom with Auto Y-Rescaling**: Per-card `Zoom` toggle (`X+`, `Y+`, `1:1`, bottom X slider, and right-side Y slider). Zooming along X automatically rescales the Y-axis to the min/max of the visible X window.
 - **Continuous Stitched Relative Time**: Per-chart `Step` / `Rel. Time` toggle that interpolates gaps between split `events.out.tfevents.*` files using each tag's average within-file interval.
+- **AI Prediction**: Per-tag 🤖 toggle overlays an in-browser ONNX forecast of the Base Run — the next 25% of the series as four chunk means with a ±2σ band — with a power-law fit as fallback. See [AI Prediction](#ai-prediction).
+
+## AI Prediction
+
+![AI Prediction](docs/ai-prediction.png)
+
+The 🤖 toggle on a tag card predicts where the Base Run's curve goes next. Inference runs entirely in the browser (onnxruntime-web, WebAssembly) against `app/assets/trend_predictor.onnx`, a small Transformer trained on historical TensorBoard scalar curves. It reads the run's raw points (no EMA, no downsampling), forecasts the next 25% of the series as four chunk means, and draws them as a dashed line with a ±2σ band. If the model cannot be loaded, a power-law fit is drawn instead. Predictions apply to the Base Run only and are not shown in Views.
+
+The training code for the model lives in [`trend-pred/`](trend-pred/) (`train.py`, `model.py`).
 
 ## Setup (Python 3.12+)
 

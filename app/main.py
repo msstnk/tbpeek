@@ -5,10 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
 from fastapi.responses import HTMLResponse
 
 from app.models import (
     HealthResponse,
+    RawSeriesRequest,
+    RawSeriesResponse,
     RunSummary,
     SeriesBatchRequest,
     SeriesItemResponse,
@@ -18,6 +21,7 @@ from app.models import (
 from app.store import LogStore
 
 STATIC_DIR = Path(__file__).parent / "static"
+MODEL_PATH = Path(__file__).resolve().parent / "assets" / "trend_predictor.onnx"
 
 
 def create_app(
@@ -71,5 +75,23 @@ def create_app(
         reqs = [(item.run, item.tag, item.after_step) for item in body.requests]
         items = store.get_series_batch(reqs, max_points=body.max_points)
         return [SeriesItemResponse(**item) for item in items]
+
+    @app.post("/api/raw-series", response_model=RawSeriesResponse)
+    def post_raw_series(body: RawSeriesRequest) -> RawSeriesResponse:
+        # Raw points for client-side forecast inference: no LTTB, and the
+        # tail cap matches the model's maximum input length.
+        points = store.get_raw_points(body.run, body.tag)
+        total = len(points)
+        return RawSeriesResponse(
+            run=body.run, tag=body.tag, points=points[-10240:], total_points=total
+        )
+
+    @app.get("/trend_predictor.onnx")
+    def get_forecast_model() -> FileResponse:
+        return FileResponse(
+            MODEL_PATH,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     return app
