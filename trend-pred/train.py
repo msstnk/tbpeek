@@ -1654,6 +1654,7 @@ def train(args: argparse.Namespace) -> None:
         list(model.parameters()) + list(head.parameters()),
         lr=args.lr,
         weight_decay=1e-2,
+        fused=device.type == "cuda",
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
