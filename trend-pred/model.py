@@ -36,11 +36,12 @@ class SwiGLU(nn.Module):
 
 
 class CausalSelfAttention(nn.Module):
-    """Causal Multi-Head Attention constructed with standard ops (without SDPA)."""
+    """Causal multi-head attention: SDPA normally, a manual matmul path for ONNX export."""
 
     def __init__(self, d_model: int, n_heads: int, dropout: float = 0.1) -> None:
         super().__init__()
-        assert d_model % n_heads == 0
+        if d_model % n_heads:
+            raise ValueError(f"d_model {d_model} not divisible by n_heads {n_heads}")
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
         self.scale = 1.0 / math.sqrt(self.head_dim)
@@ -61,7 +62,7 @@ class CausalSelfAttention(nn.Module):
         if torch.onnx.is_in_onnx_export():
             # Manual path: this is the exported graph.
             scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
-            scores = scores.masked_fill(~attn_mask, -1e4)
+            scores = scores.masked_fill(~attn_mask, -1e9)
             attn = torch.softmax(scores, dim=-1)
             attn = self.attn_dropout(attn)
             out = torch.matmul(attn, v)
@@ -108,7 +109,7 @@ class PredictionHead(nn.Module):
     softplus(raw width), so env_hi >= env_lo by construction.
     """
 
-    N_SIGMA = 16
+    N_SIGMA = 16  # width of the 16-level targets; TrendPredictor requires num_chunks == 4
 
     def __init__(self, d_model: int, num_chunks: int) -> None:
         super().__init__()
@@ -267,6 +268,8 @@ class TrendPredictor(nn.Module):
         constant over a patch except right after a boundary).
         """
         bsz, seq_len, patch_size, channels = x.shape
+        if seq_len > self.max_patches:
+            raise ValueError(f"seq_len {seq_len} exceeds max_patches {self.max_patches}")
 
         x_seq = x.reshape(bsz, seq_len * patch_size, channels).transpose(1, 2)
         k = self.conv_kernel_size
@@ -409,9 +412,10 @@ class TrendHead(nn.Module):
       express point-level jitter.
     - Residual: a per-point MLP over the 64 points. Each point
       sees the latent, its parent chunk's level with the two
-      neighbouring levels (edge-replicated), three local-coordinate
-      features (u - 0.5, sin(2 pi u), cos(2 pi u) with u the
-      in-chunk coordinate), and the last TAIL_LEN raw normalized
+      neighbouring levels (edge-replicated), local-coordinate
+      features (u - 0.5, t - 0.5, then sin/cos(2 pi k u) for
+      k = 1..fourier_k, u the in-chunk coordinate, t the position
+      in the horizon), and the last TAIL_LEN raw normalized
       prefix values (the tail, expressed in the head's output
       frame: prefix values minus the tail reference the targets
       are centered by). The raw per-point output is projected to
@@ -495,11 +499,11 @@ class TrendHead(nn.Module):
         self.trend_fc2 = nn.Linear(trend_dim, self.N_BASIS, bias=True)
 
         # Residual per-point MLP (weight-shared across points):
-        # latent ++ [L_c, L_prev, L_next] ++ [u - 0.5, sin, cos]
-        # ++ tail = latent_dim + 3 + 3 + TAIL_LEN inputs.
-        # Split into a shared Linear over the 192 point-constant
-        # features (latent ++ tail, computed once per row) and a
-        # per-point Linear over the 6 varying ones; bias-free, so the
+        # latent ++ [L_c, L_prev, L_next] ++ pos features ++ tail.
+        # Split into a shared Linear over the latent_dim + TAIL_LEN
+        # point-constant features (latent ++ tail, computed once per
+        # row) and a per-point Linear over the 3 + n_pos varying ones
+        # (n_pos = 2 + 2 * fourier_k); bias-free, so the
         # sum equals one Linear over the concatenation.
         self.res_in_shared = nn.Linear(
             latent_dim + self.TAIL_LEN, hidden_dim, bias=False
@@ -525,7 +529,9 @@ class TrendHead(nn.Module):
             latent: [B, latent_dim] encoder latent
             mu: [B, 4] encoder per-chunk mean deltas
             tail: [B, TAIL_LEN] last raw normalized prefix values
-                minus the tail reference, in the output frame
+                minus the tail reference, in the output frame. Prefixes
+                shorter than TAIL_LEN are front-padded by repeating the
+                first value (as in training), not with zeros.
         Returns:
             (values, trend, residual): values [B, 64] composed curve
             (chunk mean levels relative to the input tail mean),
@@ -560,7 +566,7 @@ class TrendHead(nn.Module):
                 self.pos_feat.unsqueeze(0).expand(bsz, self.NUM_POINTS, -1),
             ],
             dim=-1,
-        )  # [B, 64, 7]
+        )  # [B, 64, 3 + 2 + 2*fourier_k]
         const = torch.cat([latent, tail], dim=-1)  # [B, latent_dim + TAIL_LEN]
         h = self.res_in_shared(const).unsqueeze(1) + self.res_in_pt(pt_feats)
         h = self.res_swiglu(self.res_norm(h))
