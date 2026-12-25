@@ -1063,7 +1063,8 @@ class PackedDataset(Dataset):
 
     A segment is one draw: span = min(len, row length) points at a
     start chosen by the anchored mixture (len > span only: head
-    anchor / tail anchor / uniform), sign flip (training only).
+    anchor / tail anchor / uniform), sign flip, then ramp
+    augmentation (training only; see _assemble).
     Its encoder patches are the span // patch_size full patches;
     the points after them (the last partial patch) are only the
     future of the targets. Positions p of a segment satisfy the
@@ -1093,6 +1094,8 @@ class PackedDataset(Dataset):
         train: bool = True,
         anchor_head_prob: float = 0.2,
         anchor_tail_prob: float = 0.2,
+        ramp_prob: float = 0.0,
+        ramp_max: float = 2.0,
     ) -> None:
         self.rows = rows
         self.K = positions
@@ -1104,6 +1107,8 @@ class PackedDataset(Dataset):
         self.train = train
         self.anchor_head_prob = anchor_head_prob
         self.anchor_tail_prob = anchor_tail_prob
+        self.ramp_prob = ramp_prob if train else 0.0  # validation: never
+        self.ramp_max = ramp_max
         # shortest series with one (fallback) position: 1 patch + num_chunks
         min_len = DENSE_MIN_IN_LEN + num_chunks
         self.series = [s for s in series_list if len(s) >= min_len]
@@ -1201,7 +1206,15 @@ class PackedDataset(Dataset):
         epoch, step = index
         segs = self._plan_epoch(epoch)[step]
         rng = np.random.default_rng((self.seed, epoch, step, int(self.train)))
-        items = [(s, r, c0, *self._draw(s, rng)) for s, r, c0 in segs]
+        # ramp draws use their own stream so that ramp_prob = 0 leaves
+        # every other draw (start, flip, position order) untouched
+        rrng = np.random.default_rng((self.seed, epoch, step, 2))
+        items = []
+        for s, r, c0 in segs:
+            ramp = 0.0  # multiplier u in [-1, 1] of ramp_max * scale; 0 = none
+            if self.ramp_prob > 0 and rrng.random() < self.ramp_prob:
+                ramp = float(rrng.uniform(-1.0, 1.0))
+            items.append((s, r, c0, *self._draw(s, rng), ramp))
         return self._assemble(items, rng)
 
     def _positions(self, span_len: int) -> tuple[np.ndarray, np.ndarray]:
@@ -1222,7 +1235,7 @@ class PackedDataset(Dataset):
         return np.array([q]), np.array([hv], dtype=np.int64)
 
     def _assemble(self, items, rng) -> dict:
-        """items: (series_idx, row, first slot, start, flip) per segment."""
+        """items: (series_idx, row, first slot, start, flip, ramp) per segment."""
         R, P, T, ps, K = self.rows, self.P, self.T, self.patch_size, self.K
         pts = np.zeros((R, T), dtype=np.float32)
         means = np.zeros((R, P), dtype=np.float64)
@@ -1230,10 +1243,14 @@ class PackedDataset(Dataset):
         seg_id = np.full((R, P), -1, dtype=np.int32)
         pos_in_seg = np.zeros((R, P), dtype=np.int64)
         per_seg = []
-        for j, (s, r, c0, start, flip) in enumerate(items):
+        for j, (s, r, c0, start, flip, ramp) in enumerate(items):
             span_len = int(self.spans[s])
             span = self.series[s][start : start + span_len]
             span = -span if flip else span
+            if ramp:  # order: sign flip first, then ramp (independent draws)
+                span = span.astype(np.float64)
+                delta = ramp * self.ramp_max * instance_norm_scale(span)
+                span = span + delta * (np.arange(span_len) / span_len)
             pts[r, c0 * ps : c0 * ps + span_len] = span
             n_pos = span_len // ps
             m, sc = causal_patch_frames(span[: n_pos * ps].astype(np.float64), ps)
@@ -1790,6 +1807,8 @@ def train(args: argparse.Namespace) -> None:
         seed=args.seed,
         anchor_head_prob=args.anchor_head_prob,
         anchor_tail_prob=args.anchor_tail_prob,
+        ramp_prob=args.ramp_prob,
+        ramp_max=args.ramp_max,
         **pk,
     )
     val_dataset = PackedDataset(
@@ -2112,6 +2131,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--packed-rows", type=int, default=128)
     parser.add_argument("--packed-positions", type=int, default=24576)
     parser.add_argument("--anchor-head-prob", type=float, default=0.2)
+    parser.add_argument("--ramp-prob", type=float, default=0.25,
+                        help="per-segment probability of a linear ramp "
+                             "augmentation (packed training only)")
+    parser.add_argument("--ramp-max", type=float, default=2.0,
+                        help="ramp delta ~ U(+-ramp_max * p90-p10 scale)")
     parser.add_argument("--anchor-tail-prob", type=float, default=0.2)
     parser.add_argument("--val-ratio", type=float, default=0.2)
     parser.add_argument("--epochs", type=int, default=30)
