@@ -72,70 +72,88 @@ def collate_skip_none(batch: list[tuple | None]):
     return default_collate(valid_batch)
 
 
-def _load_single_tfevents_file(
-    args: tuple[str, int, list[str] | None, dict[str, int]],
-) -> tuple[Path, list[np.ndarray], str | None, int]:
-    """Worker function to parse a single tfevents file in a separate process.
+def _segments_from_events(
+    wall: np.ndarray, step: np.ndarray, value: np.ndarray, min_length: int
+) -> tuple[list[tuple[int, np.ndarray]], int]:
+    """Cuts one (run, tag) event stream into series.
 
-    The last return element counts series skipped by the extreme-value
-    rule (non-finite or |value| > MAX_ABS_VALUE).
+    Events are in wall_time order; a step that decreases relative to
+    the previous event (rewind) closes the current series. Within a
+    series events are sorted by step and deduplicated by step keeping
+    the latest wall_time. Returns ([(segment_index, float32 values)],
+    skipped_extreme). Segment indices count every segment of the
+    stream, dropped ones included, so identities are stable.
     """
-    file_str, min_length, tag_keywords, size_guidance = args
-    ef = Path(file_str)
-
-    try:
-        ea = EventAccumulator(str(ef), size_guidance=size_guidance)
-        ea.Reload()
-    except Exception as e:
-        return ef, [], f"Failed to load {ef}: {e}", 0
-
-    file_series: list[np.ndarray] = []
+    order = np.argsort(wall, kind="stable")
+    wall, step, value = wall[order], step[order], value[order]
+    cuts = np.nonzero(np.diff(step) < 0)[0] + 1
+    out: list[tuple[int, np.ndarray]] = []
     skipped_extreme = 0
-    tags = ea.Tags().get("scalars", [])
-    for tag in tags:
-        if tag_keywords and not any(k in tag for k in tag_keywords):
+    bounds = np.concatenate([[0], cuts, [len(step)]])
+    for seg in range(len(bounds) - 1):
+        a, b = bounds[seg], bounds[seg + 1]
+        if b - a < min_length:
             continue
-
-        try:
-            events = ea.Scalars(tag)
-        except Exception as e:
-            logger.warning("Failed to read tag '%s' in %s: %s", tag, ef, e)
-            continue
-
-        # Skip series containing non-finite or extreme values.
-        if any(
-            not math.isfinite(e.value) or abs(e.value) > MAX_ABS_VALUE
-            for e in events
-        ):
+        v = value[a:b]
+        if not np.all(np.isfinite(v)) or np.max(np.abs(v)) > MAX_ABS_VALUE:
             skipped_extreme += 1
             continue
-
-        if len(events) < min_length:
+        o = np.lexsort((wall[a:b], step[a:b]))  # by step, then wall_time
+        s = step[a:b][o]
+        keep = np.append(s[1:] != s[:-1], True)  # last of each step = latest
+        values = v[o][keep].astype(np.float32)
+        if len(values) < min_length or np.std(values) < 1e-8:
             continue
+        out.append((seg, values))
+    return out, skipped_extreme
 
-        # Sort by step and wall_time, deduplicate steps (keep latest), drop non-finite values
-        events.sort(key=lambda x: (x.step, x.wall_time))
-        dedup: dict[int, float] = {}
-        for e in events:
-            if math.isfinite(e.value):
-                dedup[e.step] = e.value
 
-        if len(dedup) < min_length:
+def _load_run_dir(
+    args: tuple[str, list[str], int, list[str] | None, dict[str, int]],
+) -> tuple[str, list[tuple[str, int, np.ndarray]], list[str], int]:
+    """Worker: parses all event files of one run directory and merges
+    them per tag into series (see _segments_from_events).
+
+    Returns (dir, [(tag, segment, values)], errors, skipped_extreme).
+    """
+    dir_str, files, min_length, tag_keywords, size_guidance = args
+    cols: dict[str, list[np.ndarray]] = {}
+    errors: list[str] = []
+    for f in files:
+        try:
+            ea = EventAccumulator(f, size_guidance=size_guidance)
+            ea.Reload()
+        except Exception as e:
+            errors.append(f"Failed to load {f}: {e}")
             continue
+        for tag in ea.Tags().get("scalars", []):
+            if tag_keywords and not any(k in tag for k in tag_keywords):
+                continue
+            try:
+                events = ea.Scalars(tag)
+            except Exception as e:
+                logger.warning("Failed to read tag '%s' in %s: %s", tag, f, e)
+                continue
+            if events:
+                cols.setdefault(tag, []).append(
+                    np.array(
+                        [(e.wall_time, e.step, e.value) for e in events],
+                        dtype=np.float64,
+                    )
+                )
+    series: list[tuple[str, int, np.ndarray]] = []
+    skipped = 0
+    for tag in sorted(cols):
+        a = np.concatenate(cols[tag])
+        segs, n_skip = _segments_from_events(
+            a[:, 0], a[:, 1].astype(np.int64), a[:, 2], min_length
+        )
+        skipped += n_skip
+        series.extend((tag, seg, v) for seg, v in segs)
+    return dir_str, series, errors, skipped
 
-        values = np.array(list(dedup.values()), dtype=np.float32)
-        if np.std(values) < 1e-8:
-            continue
 
-        file_series.append(values)
-    return ef, file_series, None, skipped_extreme
-
-
-_CACHE_INDEX_KEY = "__index__"
-
-
-class _CacheMismatch(Exception):
-    pass
+_CACHE_NAME = "tfevents_series"
 
 
 def _tfevents_fingerprint(
@@ -163,6 +181,7 @@ def _tfevents_fingerprint(
                     "min_length": min_length,
                     "tag_keywords": tag_keywords,
                     "max_scalars_per_tag": max_scalars_per_tag,
+                    "merge": "dir-rewind-v1",
                 },
                 "sources": sources,
             }
@@ -188,93 +207,79 @@ def _fingerprint_diff(old: dict | None, new: dict) -> str | None:
     return None
 
 
-def _save_tfevents_cache(
-    grouped: dict[Path, list[np.ndarray]], cp: Path, fingerprint: dict
+# Series identity: (run directory, tag, segment index).
+SeriesId = tuple[str, str, int]
+
+
+def _save_series_cache(
+    series: list[np.ndarray], ids: list[SeriesId], cache_dir: Path, fingerprint: dict
 ) -> None:
-    """Writes the grouped series to an .npz cache.
-
-    One array per series under key f"{file_idx:04d}_{series_idx:05d}", plus a
-    reserved index key holding a JSON document (as uint8 bytes) with the
-    ordered file paths and per-file series counts, so loading reconstructs
-    the dict with identical key order and float32 values.
-    """
-    files = list(grouped.keys())
-    index = {
-        "files": [str(p) for p in files],
-        "counts": [len(grouped[p]) for p in files],
-        "fingerprint": fingerprint,
-    }
-    arrays: dict[str, np.ndarray] = {
-        _CACHE_INDEX_KEY: np.frombuffer(
-            json.dumps(index).encode("utf-8"), dtype=np.uint8
-        )
-    }
-    for fi, p in enumerate(files):
-        for si, series in enumerate(grouped[p]):
-            arrays[f"{fi:04d}_{si:05d}"] = np.asarray(series, dtype=np.float32)
-    cp.parent.mkdir(parents=True, exist_ok=True)
-    with cp.open("wb") as f:
-        np.savez(f, **arrays)
-    logger.info("Saved tfevents cache to: %s", cp)
+    """Writes all series concatenated as float32 (<name>.f32) plus a JSON
+    index (<name>.json: fingerprint and [dir, tag, segment, offset,
+    length] per series). The JSON is written last; its presence marks a
+    complete cache."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    data_p = cache_dir / f"{_CACHE_NAME}.f32"
+    index_p = cache_dir / f"{_CACHE_NAME}.json"
+    index_p.unlink(missing_ok=True)
+    rows, offset = [], 0
+    with data_p.open("wb") as f:
+        for s, (d, tag, seg) in zip(series, ids, strict=True):
+            f.write(np.ascontiguousarray(s, dtype=np.float32).tobytes())
+            rows.append([d, tag, seg, offset, len(s)])
+            offset += len(s)
+    index_p.write_text(json.dumps({"fingerprint": fingerprint, "series": rows}))
+    logger.info("Saved tfevents cache to: %s (%d series)", data_p, len(rows))
 
 
-def _load_tfevents_cache(
-    cp: Path, fingerprint: dict
-) -> dict[Path, list[np.ndarray]] | None:
-    """Loads an .npz cache written by _save_tfevents_cache.
-
-    Returns None (after logging why) if its fingerprint does not match.
-    """
-    with np.load(cp) as z:
-        index = json.loads(z[_CACHE_INDEX_KEY].tobytes().decode("utf-8"))
-        diff = _fingerprint_diff(index.get("fingerprint"), fingerprint)
-        if diff is not None:
-            logger.info("Cache %s rejected: %s. Rescanning.", cp, diff)
-            return None
-        grouped: dict[Path, list[np.ndarray]] = {}
-        for fi, (fname, count) in enumerate(
-            zip(index["files"], index["counts"], strict=True)
-        ):
-            grouped[Path(fname)] = [z[f"{fi:04d}_{si:05d}"] for si in range(count)]
-    return grouped
+def _load_series_cache(
+    cache_dir: Path, fingerprint: dict
+) -> tuple[list[np.ndarray], list[SeriesId]] | None:
+    """Memory-maps the cache written by _save_series_cache; series are
+    read-only views into the map (never write into them). Returns None
+    (after logging why) if the fingerprint does not match."""
+    data_p = cache_dir / f"{_CACHE_NAME}.f32"
+    index = json.loads((cache_dir / f"{_CACHE_NAME}.json").read_text())
+    diff = _fingerprint_diff(index.get("fingerprint"), fingerprint)
+    if diff is not None:
+        logger.info("Cache %s rejected: %s. Rescanning.", data_p, diff)
+        return None
+    mm = np.memmap(data_p, dtype=np.float32, mode="r")
+    series = [mm[o : o + n] for _, _, _, o, n in index["series"]]
+    ids = [(d, t, s) for d, t, s, _, _ in index["series"]]
+    return series, ids
 
 
-def load_tfevents_grouped(
+def load_tfevents_series(
     logs_dir: str | Path,
-    min_length: int = 320,
+    min_length: int = 32,
     tag_keywords: list[str] | None = None,
-    cache_path: str | Path | None = None,
+    cache_dir: str | Path | None = None,
     max_scalars_per_tag: int = 0,
     num_workers: int | None = None,
-) -> dict[Path, list[np.ndarray]]:
+) -> tuple[list[np.ndarray], list[SeriesId]]:
     """
-    Recursively loads events.out.tfevents.* files under logs_dir using multiple
-    processes and returns a mapping from event file path to scalar series.
+    Recursively scans events.out.tfevents.* under logs_dir with multiple
+    processes. Files are grouped by parent directory (one directory =
+    one run) and merged per tag into series (see _segments_from_events).
+    Returns (series, ids) with ids[i] = (directory, tag, segment).
     """
     fingerprint = None
-    if cache_path is not None:
-        cp = Path(cache_path)
-        if cp.exists() and Path(logs_dir).exists():
-            logger.info("Loading cached tfevents data from: %s", cp)
+    if cache_dir is not None:
+        cdir = Path(cache_dir)
+        if (cdir / f"{_CACHE_NAME}.json").exists() and Path(logs_dir).exists():
+            logger.info("Loading cached tfevents data from: %s", cdir)
             try:
                 fingerprint = _tfevents_fingerprint(
                     logs_dir, min_length, tag_keywords, max_scalars_per_tag
                 )
-                grouped = _load_tfevents_cache(cp, fingerprint)
-                if grouped is None:
-                    raise _CacheMismatch
-                total_series = sum(len(v) for v in grouped.values())
-                logger.info(
-                    "Loaded %d scalar series from %d files (cache).",
-                    total_series,
-                    len(grouped),
-                )
-                return grouped
-            except _CacheMismatch:
-                pass
+                loaded = _load_series_cache(cdir, fingerprint)
+                if loaded is not None:
+                    logger.info("Loaded %d scalar series (cache, mmap).", len(loaded[0]))
+                    return loaded
             except Exception as e:
                 logger.warning(
-                    "Failed to read cache %s (%s). Rebuilding from raw files.", cp, e
+                    "Failed to read cache %s (%s). Rebuilding from raw files.", cdir, e
                 )
 
     logs_path = Path(logs_dir)
@@ -287,13 +292,17 @@ def load_tfevents_grouped(
             f"No events.out.tfevents.* files found under: {logs_path.resolve()}"
         )
 
-    if cache_path is not None and fingerprint is None:
+    if cache_dir is not None and fingerprint is None:
         fingerprint = _tfevents_fingerprint(
             logs_dir, min_length, tag_keywords, max_scalars_per_tag, event_files
         )
 
+    by_dir: dict[str, list[str]] = {}
+    for ef in event_files:
+        by_dir.setdefault(str(ef.parent), []).append(str(ef))
+
     cpu_count = os.cpu_count() or 4
-    workers = max(1, min(num_workers or min(cpu_count, 8), len(event_files)))
+    workers = max(1, min(num_workers or min(cpu_count, 8), len(by_dir)))
 
     size_guidance = {
         "scalars": max_scalars_per_tag,
@@ -305,44 +314,51 @@ def load_tfevents_grouped(
     }
 
     logger.info(
-        "Found %d tfevents files under %s. Loading with %d worker processes...",
+        "Found %d tfevents files in %d run directories under %s. "
+        "Loading with %d worker processes...",
         len(event_files),
+        len(by_dir),
         logs_path,
         workers,
     )
 
-    tasks = [(str(ef), min_length, tag_keywords, size_guidance) for ef in event_files]
+    tasks = [
+        (d, files, min_length, tag_keywords, size_guidance)
+        for d, files in sorted(by_dir.items())
+    ]
 
-    grouped: dict[Path, list[np.ndarray]] = {}
-    total_series = 0
+    results: dict[str, list[tuple[str, int, np.ndarray]]] = {}
     total_skipped_extreme = 0
     failed_files = 0
     completed = 0
 
     mp_ctx = mp.get_context("spawn")
     with ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx) as executor:
-        futures = [executor.submit(_load_single_tfevents_file, t) for t in tasks]
+        futures = [executor.submit(_load_run_dir, t) for t in tasks]
         for future in as_completed(futures):
             completed += 1
-            ef, file_series, err, n_skipped_extreme = future.result()
+            d, dir_series, errors, n_skipped_extreme = future.result()
             total_skipped_extreme += n_skipped_extreme
-            if err is not None:
-                failed_files += 1
+            failed_files += len(errors)
+            for err in errors:
                 logger.warning("%s", err)
-            elif file_series:
-                grouped[ef] = file_series
-                total_series += len(file_series)
+            results[d] = dir_series
+            if completed == 1 or completed % 50 == 0 or completed == len(tasks):
+                logger.info("[%d/%d] Parsed run directories", completed, len(tasks))
 
-            if completed == 1 or completed % 50 == 0 or completed == len(event_files):
-                logger.info(
-                    "[%d/%d] Parsed tfevents files", completed, len(event_files)
-                )
+    # Deterministic order regardless of completion order.
+    series: list[np.ndarray] = []
+    ids: list[SeriesId] = []
+    for d in sorted(results):
+        for tag, seg, v in results[d]:
+            series.append(v)
+            ids.append((d, tag, seg))
 
     logger.info(
-        "Finished loading: %d valid scalar series from %d/%d files (failed: %d).",
-        total_series,
-        len(grouped),
-        len(event_files),
+        "Finished loading: %d valid scalar series from %d run directories "
+        "(failed files: %d).",
+        len(series),
+        len(by_dir),
         failed_files,
     )
     logger.info(
@@ -350,70 +366,37 @@ def load_tfevents_grouped(
         total_skipped_extreme,
         MAX_ABS_VALUE,
     )
-    if not grouped:
+    if not series:
         raise ValueError(
             f"No valid scalar series (>= {min_length} steps) found under: {logs_path.resolve()}"
         )
 
-    if cache_path is not None:
-        _save_tfevents_cache(grouped, Path(cache_path), fingerprint)
+    if cache_dir is not None:
+        _save_series_cache(series, ids, Path(cache_dir), fingerprint)
+        # Serve the freshly written map so memory behaves the same as a cache hit.
+        loaded = _load_series_cache(Path(cache_dir), fingerprint)
+        if loaded is not None:
+            return loaded
+    return series, ids
 
-    return grouped
 
-
-def split_train_val(
-    grouped: dict[Path, list[np.ndarray]],
-    val_ratio: float,
-    seed: int,
+def split_series(
+    series: list[np.ndarray], val_ratio: float, seed: int
 ) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Randomly assigns whole series (the run x tag units) to train/val.
+
+    Seeded by `seed`; the same tag in a different run is an independent
+    unit and may land on either side.
     """
-    Splits data into Train and Val sets by event file to prevent overlap
-    between splits. Falls back to series-level splitting if only one file exists.
-    """
-    rng = random.Random(seed)
-    files = list(grouped.keys())
-    rng.shuffle(files)
-
-    if len(files) >= 2:
-        val_file_count = max(1, int(round(len(files) * val_ratio)))
-        val_file_count = min(val_file_count, len(files) - 1)
-        val_files = set(files[:val_file_count])
-
-        train_series: list[np.ndarray] = []
-        val_series: list[np.ndarray] = []
-        for f, s_list in grouped.items():
-            if f in val_files:
-                val_series.extend(s_list)
-            else:
-                train_series.extend(s_list)
-
-        logger.info(
-            "Split by file: Train=%d files (%d series), Val=%d files (%d series)",
-            len(files) - val_file_count,
-            len(train_series),
-            val_file_count,
-            len(val_series),
-        )
-        return train_series, val_series
-
-    # Fallback when only a single event file is available
-    all_series = grouped[files[0]].copy()
-    if len(all_series) < 2:
-        raise ValueError(
-            "Need at least 2 valid series across all files to split into train/val."
-        )
-    rng.shuffle(all_series)
-    val_count = max(1, int(round(len(all_series) * val_ratio)))
-    val_count = min(val_count, len(all_series) - 1)
-
-    val_series = all_series[:val_count]
-    train_series = all_series[val_count:]
-    logger.warning(
-        "Only 1 valid event file found; split by series instead: Train=%d series, Val=%d series",
-        len(train_series),
-        len(val_series),
-    )
-    return train_series, val_series
+    if len(series) < 2:
+        raise ValueError("Need at least 2 valid series to split into train/val.")
+    idx = list(range(len(series)))
+    random.Random(seed).shuffle(idx)
+    val_count = min(max(1, int(round(len(idx) * val_ratio))), len(idx) - 1)
+    val = [series[i] for i in sorted(idx[:val_count])]
+    train = [series[i] for i in sorted(idx[val_count:])]
+    logger.info("Split by series: Train=%d, Val=%d", len(train), len(val))
+    return train, val
 
 
 def instance_norm_scale(values: np.ndarray) -> float:
@@ -1634,20 +1617,18 @@ def train(args: argparse.Namespace) -> None:
         [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else None
     )
     min_length = args.min_in_steps + args.num_chunks
-    cache_path = None if args.no_cache else (
-        Path(__file__).parent / "data" / ".cache" / "tfevents_cache.npz"
-    )
+    cache_dir = None if args.no_cache else Path(__file__).parent / "data" / ".cache"
 
-    grouped = load_tfevents_grouped(
+    series, _ids = load_tfevents_series(
         logs_dir=args.logs_dir,
         min_length=min_length,
         tag_keywords=tag_keywords,
-        cache_path=cache_path,
+        cache_dir=cache_dir,
         max_scalars_per_tag=args.max_scalars_per_tag,
         num_workers=(args.load_workers if args.load_workers > 0 else None),
     )
-    train_series, val_series = split_train_val(
-        grouped, val_ratio=args.val_ratio, seed=args.seed
+    train_series, val_series = split_series(
+        series, val_ratio=args.val_ratio, seed=args.seed
     )
 
     logger.info(
@@ -1971,7 +1952,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-cache",
         action="store_true",
-        help="Disable reading/writing data/.cache/tfevents_cache.npz",
+        help="Disable reading/writing the series cache in data/.cache/",
     )
     parser.add_argument(
         "--dense-cache-size",
