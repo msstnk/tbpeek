@@ -6,12 +6,14 @@ from tfevents files (no training cache involved) and writes one PNG per
 series -- history, true future, the encoder's 4 chunk levels with the
 +/-2 sigma band, and the head's 64-point curve -- plus a stdout summary
 line per series (tag, length, true vs predicted mean |diff| of the
-future). When the encoder ONNX has a "rho" output, the head curve
-+/- 2 rho per 16-point chunk is drawn as a filled band (the
-prediction interval for the point values) and its empirical
-coverage of the true future (64 segment means) is printed; the
-+/-2 sigma band is then drawn as dashed lines at the chunk levels
-instead of a fill. Intended for eyeballing a new export against known series
+future). When the encoder ONNX has "env_lo" / "env_hi" outputs, the
+per-chunk envelope (the range the future points can lie in) is drawn
+as a filled band, the 16-value sigma as dashed +/-2 sigma lines around
+each sub-chunk's parent chunk level, and the per-point inclusion rate
+of the true future plus the mean envelope width are printed. Older
+exports still render: a "rho" output gives the head curve +/- 2 rho
+band (with its 64-segment coverage), else only the +/-2 sigma band.
+Intended for eyeballing a new export against known series
 before deploying it, and for comparing model variants on the same
 samples.
 
@@ -195,8 +197,15 @@ def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool):
     tail_ref = float(np.mean(norm[-tail_k:]))
     levels_norm = tail_ref + np.cumsum(mu)
     levels = mean + scale * levels_norm
-    lows = levels - BAND_K * sigma * scale
-    highs = levels + BAND_K * sigma * scale
+    sig16 = None
+    lows = highs = None
+    if sigma.size == 16:
+        # sub-chunk j is centered on its parent chunk's level
+        centers = np.repeat(levels, 16 // CHUNKS)
+        sig16 = (centers - BAND_K * sigma * scale, centers + BAND_K * sigma * scale)
+    else:
+        lows = levels - BAND_K * sigma * scale
+        highs = levels + BAND_K * sigma * scale
 
     head_feeds = {
         "latent": latent,
@@ -227,7 +236,19 @@ def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool):
         )
         rho_band = (lo, hi, float(np.mean((seg >= lo) & (seg <= hi))))
 
+    env = None
+    if "env_lo" in vals and "env_hi" in vals:
+        e_lo = mean + scale * (tail_ref + np.asarray(vals["env_lo"], dtype=np.float64).reshape(-1))
+        e_hi = mean + scale * (tail_ref + np.asarray(vals["env_hi"], dtype=np.float64).reshape(-1))
+        # chunk of future point t: boundaries (horizon * k) // CHUNKS
+        edges = (horizon * np.arange(CHUNKS + 1)) // CHUNKS
+        chunk_of = np.searchsorted(edges[1:], np.arange(horizon), side="right")
+        inside = (future >= e_lo[chunk_of]) & (future <= e_hi[chunk_of])
+        env = (e_lo, e_hi, float(np.mean(inside)), float(np.mean(e_hi - e_lo)))
+
     return {
+        "env": env,
+        "sig16": sig16,
         "rho_band": rho_band,
         "total": total,
         "horizon": horizon,
@@ -319,16 +340,22 @@ def main() -> None:
         fx = np.arange(split, split + horizon)
         ax.plot(fx, future, color="#1a7f37", lw=0.9, label="true future")
         rb = r["rho_band"]
+        env, sig16 = r["env"], r["sig16"]
         for c in range(CHUNKS):
             x0 = split + c * horizon / CHUNKS
             x1 = split + (c + 1) * horizon / CHUNKS
-            if rb is None:
+            if env is not None:
+                ax.fill_between(
+                    [x0, x1], [env[0][c]] * 2, [env[1][c]] * 2,
+                    color="#d29922", alpha=0.18, lw=0,
+                )
+            elif rb is None and sig16 is None:
                 ax.fill_between(
                     [x0, x1], [r["lows"][c]] * 2, [r["highs"][c]] * 2,
                     color="#d29922", alpha=0.18, lw=0,
                 )
             ax.plot([x0, x1], [r["levels"][c]] * 2, color="#d29922", lw=1.6)
-            if rb is not None:
+            if rb is not None and env is None:
                 ax.plot(
                     [x0, x1], [r["lows"][c]] * 2,
                     color="#57606a", lw=1.0, ls="--",
@@ -337,11 +364,21 @@ def main() -> None:
                     [x0, x1], [r["highs"][c]] * 2,
                     color="#57606a", lw=1.0, ls="--",
                 )
+        if sig16 is not None:
+            # sub-chunk j spans horizon share [(h j)//16, (h (j+1))//16)
+            for j in range(16):
+                x0 = split + (horizon * j) // 16
+                x1 = split + (horizon * (j + 1)) // 16
+                for edge in sig16:
+                    ax.plot([x0, x1], [edge[j]] * 2, color="#57606a", lw=1.0, ls="--")
         ax.plot(
             [], [], color="#d29922", lw=1.6,
-            label="encoder 4 chunks" + ("" if rb else " (+/-2 sigma)"),
+            label="encoder 4 chunks"
+            + (" (+/-2 sigma)" if rb is None and env is None and sig16 is None else ""),
         )
-        if rb is not None:
+        if env is not None:
+            ax.fill_between([], [], [], color="#d29922", alpha=0.18, lw=0, label="envelope")
+        if sig16 is not None or (rb is not None and env is None):
             ax.plot(
                 [], [], color="#57606a", lw=1.0, ls="--",
                 label="encoder +/-2 sigma",
@@ -373,6 +410,11 @@ def main() -> None:
             f"    n={length}  true future mean|diff|={true_md:.6g}  "
             f"head curve mean|diff|={pred_md:.6g}"
         )
+        if env is not None:
+            print(
+                f"    envelope point inclusion of true future: {env[2]:.3f}  "
+                f"mean width: {env[3]:.6g}"
+            )
         if rb is not None:
             print(f"    +/-2 rho band coverage of true future (64 segments): {rb[2]:.3f}")
 
