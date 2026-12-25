@@ -189,8 +189,11 @@ def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool):
     future = window[wsplit:]
     horizon = len(future)
     split = total - horizon
-    n = len(prefix)
-    feeds, norm, mean, scale = build_input(prefix, horizon)
+    # Training only sees whole-patch inputs: drop the oldest points so
+    # the last patch is full (the plotted prefix stays untrimmed).
+    model_prefix = prefix[len(prefix) % PATCH :] if len(prefix) >= PATCH else prefix
+    n = len(model_prefix)
+    feeds, norm, mean, scale = build_input(model_prefix, horizon)
     res = enc.run(None, feeds)
     vals = {o.name: v for o, v in zip(enc.get_outputs(), res)}
     mu = np.asarray(vals["mu"], dtype=np.float64).reshape(-1)
@@ -226,6 +229,10 @@ def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool):
     hvals = {o.name: v for o, v in zip(head.get_outputs(), hres)}
     hv = np.asarray(hvals["values"], dtype=np.float64).reshape(-1)
     head_vals = mean + scale * (tail_ref + hv)
+    if horizon < 128:
+        # the 64-point level is never supervised below h = 128 (see
+        # build_packed_batch level_valid): fall back to the chunk levels
+        head_vals = np.repeat(levels, 64 // CHUNKS)
 
     rho_band = None
     if "rho" in vals:
