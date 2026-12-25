@@ -865,6 +865,25 @@ def _packed_gather(batch, device):
     return {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
 
+def _pos_frame(pts_flat, bc, Lc, hc, Sc, mc, sc, nc, t_k, kc):
+    """Shared by build_packed_batch and _env_inclusion for one chunk of
+    positions: returns (framed, tail_ref, fut_len, eb). framed(idx) reads
+    segment-local point indices (clamped to the segment, so short prefixes
+    repeat the first value) in the position's frame; tail_ref is the
+    frame origin of the targets; eb are the chunk boundaries."""
+
+    def framed(idx):  # idx [Pc, n] segment-local point indices
+        v = pts_flat[bc[:, None] + idx.clamp(min=0).minimum(Sc[:, None] - 1)]
+        return _clip10((v - mc) / sc)
+
+    tail_k = torch.clamp(torch.minimum(Lc, hc // (nc * 2)), min=1)
+    tv = framed(Lc[:, None] - 1 - t_k) * (t_k < tail_k[:, None])
+    tail_ref = tv.sum(-1) / tail_k
+    fut_len = torch.clamp(torch.minimum(Sc - Lc, hc), min=0)
+    eb = torch.minimum((hc[:, None] * kc) // nc, fut_len[:, None])
+    return framed, tail_ref, fut_len, eb
+
+
 def build_packed_batch(
     batch,
     device,
@@ -935,21 +954,14 @@ def build_packed_batch(
         Lc, hc, Sc, bc = L[sl], h[sl], S[sl], base[sl]
         mc, sc = mean_g[sl, None], scale_g[sl, None]
 
-        def framed(idx):  # idx [Pc, n] segment-local point indices
-            v = pts_flat[bc[:, None] + idx.clamp(min=0).minimum(Sc[:, None] - 1)]
-            return _clip10((v - mc) / sc)
-
-        tail_k = torch.clamp(torch.minimum(Lc, hc // (nc * 2)), min=1)
-        tv = framed(Lc[:, None] - 1 - t_k) * (t_k < tail_k[:, None])
-        tail_ref = tv.sum(-1) / tail_k
-
-        fut_len = torch.clamp(torch.minimum(Sc - Lc, hc), min=0)
+        framed, tail_ref, fut_len, eb = _pos_frame(
+            pts_flat, bc, Lc, hc, Sc, mc, sc, nc, t_k, kc
+        )
         fv = framed(Lc[:, None] + t_f) * (t_f < fut_len[:, None])
         fc = torch.cat([torch.zeros_like(fv[:, :1]), fv.cumsum(-1)], dim=-1)
         seg4 = seg_means(fc, hc, fut_len, nc, kc)
         prev4 = torch.cat([tail_ref[:, None], seg4[:, :-1]], dim=-1)
         out["deltas"].append(seg4 - prev4)
-        eb = torch.minimum((hc[:, None] * kc) // nc, fut_len[:, None])
         elo, ehi, ene = [], [], []
         for c in range(nc):
             m = (t_f >= eb[:, c, None]) & (t_f < eb[:, c + 1, None])
@@ -1026,17 +1038,10 @@ def _env_inclusion(
         Lc, hc, Sc, bc = L[sl], h[sl], S[sl], base[sl]
         mc, sc = mean_g[sl, None], scale_g[sl, None]
 
-        def framed(idx):
-            v = pts_flat[bc[:, None] + idx.clamp(min=0).minimum(Sc[:, None] - 1)]
-            return _clip10((v - mc) / sc)
-
-        tail_k = torch.clamp(torch.minimum(Lc, hc // (nc * 2)), min=1)
-        tail_ref = (framed(Lc[:, None] - 1 - t_k) * (t_k < tail_k[:, None])).sum(
-            -1
-        ) / tail_k
-        fut_len = torch.clamp(torch.minimum(Sc - Lc, hc), min=0)
+        framed, tail_ref, fut_len, eb = _pos_frame(
+            pts_flat, bc, Lc, hc, Sc, mc, sc, nc, t_k, kc
+        )
         fv = framed(Lc[:, None] + t_f)
-        eb = torch.minimum((hc[:, None] * kc) // nc, fut_len[:, None])
         c = (t_f[None, :, None] >= eb[:, None, 1:]).sum(-1).clamp(max=nc - 1)
         lo = (env_lo[sl].double() + tail_ref[:, None]).gather(1, c)
         hi = (env_hi[sl].double() + tail_ref[:, None]).gather(1, c)
@@ -1184,6 +1189,8 @@ def combined_loss_packed(
     loss_main = _masked_l1(values, y64f, valid64)
     total = total + loss_main
 
+    # unweighted mean of 4 bins; differs from y16 (real-point bins) by ~1/h
+    # when h is not a multiple of 64 -- accepted as negligible
     pooled16 = values.view(rows, 16, 4).mean(dim=-1)
     loss16 = _masked_l1(pooled16, y16f, valid16)
     total = total + level16_weight * loss16
