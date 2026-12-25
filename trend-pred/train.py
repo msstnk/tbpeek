@@ -428,8 +428,8 @@ def instance_norm_scale(values: np.ndarray) -> float:
 # loops over up to 12,800 points and dominate worker CPU. The njit
 # kernels below reproduce the numpy reference implementations
 # (kept alongside, and selected when numba is unavailable or
-# TREND_PRED_NUMBA=0) value-for-value: selection returns exactly
-# the order statistics np.partition places, the running prefix
+# TREND_PRED_NUMBA=0) value-for-value: the sorted prefix buffer holds exactly
+# the order statistics np.partition would place, the running prefix
 # sums follow np.cumsum's sequential order, and future cumsums are
 # sequential scans just like np.cumsum. The one deviation is the
 # population-std fallback (zero p90-p10 range), where np.std's
@@ -451,62 +451,12 @@ USE_NUMBA = _NUMBA_AVAILABLE and os.environ.get("TREND_PRED_NUMBA", "1") != "0"
 if _NUMBA_AVAILABLE:
 
     @_njit(cache=True)
-    def _select_kth(a, k, lo, hi):
-        """In-place selection: afterwards a[k] holds the k-th
-        smallest value of the multiset a[lo:hi] (lo <= k < hi) --
-        exactly the value np.partition places at index k.
-        Median-of-three pivot with a 3-way (fat) partition, so
-        duplicate-heavy (plateau) windows still split in one pass.
-        The caller reads a[k] immediately, before any later
-        selection permutes the window again."""
-        while hi - lo > 1:
-            mid = lo + (hi - lo) // 2
-            x = a[lo]
-            y = a[mid]
-            z = a[hi - 1]
-            if x < y:
-                if y < z:
-                    pivot = y
-                elif z < x:
-                    pivot = x
-                else:
-                    pivot = z
-            else:
-                if x < z:
-                    pivot = x
-                elif z < y:
-                    pivot = y
-                else:
-                    pivot = z
-            lt = lo
-            gt = hi
-            i = lo
-            while i < gt:
-                v = a[i]
-                if v < pivot:
-                    a[i] = a[lt]
-                    a[lt] = v
-                    lt += 1
-                    i += 1
-                elif v > pivot:
-                    gt -= 1
-                    a[i] = a[gt]
-                    a[gt] = v
-                else:
-                    i += 1
-            if k < lt:
-                hi = lt
-            elif k >= gt:
-                lo = gt
-            else:
-                return
-
-    @_njit(cache=True)
     def _causal_patch_frames_kernel(v, patch_size, means, scales):
         n = v.shape[0]
         n_patches = means.shape[0]
-        scratch = np.empty(n, dtype=np.float64)
-        cand = np.empty(4, dtype=np.int64)
+        # Prefix values kept sorted: each boundary sorts only the new
+        # patch and merges it in from the back (in place).
+        buf = np.empty(n, dtype=np.float64)
         total = 0.0
         prev_e = 0
         for j in range(n_patches):
@@ -515,6 +465,18 @@ if _NUMBA_AVAILABLE:
                 e = n
             for t in range(prev_e, e):
                 total += v[t]
+            new = np.sort(v[prev_e:e])
+            a = prev_e - 1
+            b = e - prev_e - 1
+            o = e - 1
+            while b >= 0:
+                if a >= 0 and buf[a] > new[b]:
+                    buf[o] = buf[a]
+                    a -= 1
+                else:
+                    buf[o] = new[b]
+                    b -= 1
+                o -= 1
             prev_e = e
             means[j] = total / e
             r10 = 0.10 * (e - 1)
@@ -527,43 +489,10 @@ if _NUMBA_AVAILABLE:
             k90h = k90 + 1
             if k90h > e - 1:
                 k90h = e - 1
-            cand[0] = k10
-            cand[1] = k10h
-            cand[2] = k90
-            cand[3] = k90h
-            for a in range(1, 4):
-                key = cand[a]
-                b = a - 1
-                while b >= 0 and cand[b] > key:
-                    cand[b + 1] = cand[b]
-                    b -= 1
-                cand[b + 1] = key
-            for t in range(e):
-                scratch[t] = v[t]
-            p10lo = 0.0
-            p10hi = 0.0
-            p90lo = 0.0
-            p90hi = 0.0
-            prev_k = -1
-            for a in range(4):
-                k = cand[a]
-                if k == prev_k:
-                    continue
-                prev_k = k
-                _select_kth(scratch, k, 0, e)
-                val = scratch[k]
-                if k == k10:
-                    p10lo = val
-                if k == k10h:
-                    p10hi = val
-                if k == k90:
-                    p90lo = val
-                if k == k90h:
-                    p90hi = val
             f10 = r10 - k10
             f90 = r90 - k90
-            p10 = p10lo * (1.0 - f10) + p10hi * f10
-            p90 = p90lo * (1.0 - f90) + p90hi * f90
+            p10 = buf[k10] * (1.0 - f10) + buf[k10h] * f10
+            p90 = buf[k90] * (1.0 - f90) + buf[k90h] * f90
             scale = p90 - p10
             if scale == 0.0:
                 m = total / e
@@ -747,26 +676,22 @@ def _causal_patch_frames_numpy(
     csum = np.concatenate([[0.0], np.cumsum(v)])
     means = np.empty(n_patches, dtype=np.float64)
     scales = np.empty(n_patches, dtype=np.float64)
+    buf = np.empty(0, dtype=np.float64)  # sorted prefix values
+    prev_e = 0
     for j in range(n_patches):
         e = min(patch_size * (j + 1), n)
         means[j] = csum[e] / e
+        new = np.sort(v[prev_e:e])
+        buf = np.insert(buf, np.searchsorted(buf, new), new)
+        prev_e = e
         r10 = 0.10 * (e - 1)
         r90 = 0.90 * (e - 1)
-        ks = sorted(
-            {
-                int(r10),
-                min(int(r10) + 1, e - 1),
-                int(r90),
-                min(int(r90) + 1, e - 1),
-            }
-        )
-        part = np.partition(v[:e], ks)
 
         def _interp(r: float) -> float:
             lo = int(r)
             hi = min(lo + 1, e - 1)
             f = r - lo
-            return float(part[lo] * (1.0 - f) + part[hi] * f)
+            return float(buf[lo] * (1.0 - f) + buf[hi] * f)
 
         scale = _interp(r90) - _interp(r10)
         if scale == 0.0:
@@ -800,8 +725,9 @@ def causal_patch_frames(
     instance_norm_scale) of values[:patch_size * (j + 1)] (clipped
     at the array end) -- the statistics a forecaster standing at
     the end of patch j computes from exactly the points it has
-    seen. The percentiles use np.partition order statistics with
-    np.percentile's linear interpolation; the std fallback (zero
+    seen. The percentiles are order statistics of an incrementally
+    sorted prefix buffer (each boundary inserts only the new patch)
+    with np.percentile's linear interpolation; the std fallback (zero
     p90-p10 range) is np.std on the slice, exactly as
     instance_norm_scale computes it.
 
