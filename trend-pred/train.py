@@ -1482,6 +1482,10 @@ def train(args: argparse.Namespace) -> None:
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if min(args.anchor_head_prob, args.anchor_tail_prob) < 0 or (
+        args.anchor_head_prob + args.anchor_tail_prob > 1.0
+    ):
+        raise ValueError("need --anchor-head-prob, --anchor-tail-prob >= 0 and sum <= 1")
 
     tag_keywords = (
         [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else None
@@ -1703,7 +1707,8 @@ def train(args: argparse.Namespace) -> None:
             patience_counter = 0
             # cfg keeps the model-shape args (--d-model, --head-fourier-k,
             # --no-front-conv, ...) so a checkpoint can be rebuilt alone
-            cfg = vars(args)
+            # primitives only, so torch.load(weights_only=True) keeps working
+            cfg = {k: v if isinstance(v, (bool, int, float, str, type(None))) else str(v) for k, v in vars(args).items()}
             torch.save({"state": model.state_dict(), "cfg": cfg}, pt_path)
             torch.save({"state": head.state_dict(), "cfg": cfg}, head_pt_path)
             marker = " *best*"
