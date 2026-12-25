@@ -1656,6 +1656,7 @@ def evaluate(
     env_weight: float = 1.0,
     env_tau_lo: float = 0.05,
     env_tau_hi: float = 0.95,
+    limit_steps: int = 0,
 ):
     """Returns (combined val loss, delta L1, mae16, mae64, diag, env).
 
@@ -1679,7 +1680,11 @@ def evaluate(
     has_sum = torch.zeros(3, dtype=torch.float64, device=device)
     pt_hit = pt_n = w_n = 0
     w_sum = 0.0
+    nb = 0
     for batch in loader:
+        if limit_steps > 0 and nb >= limit_steps:
+            break
+        nb += 1
         inputs, targets = build_packed_batch(batch, device, **batch_cfg)
         total, nll0, mae16, mae64, diag, aux, has = combined_loss_packed(
             encoder,
@@ -1728,7 +1733,6 @@ def evaluate(
     (tot, nll, m16, m64, s16, env, d0, d1, d2, *rest) = vals
     rough = rest[:6]
     n16, n64, nev = rest[6:9]
-    nb = len(loader)
     diag_avg = (
         (
             d0 / n64,
@@ -1962,6 +1966,7 @@ def train(args: argparse.Namespace) -> None:
             env_weight=args.w_env,
             env_tau_lo=args.env_tau_lo,
             env_tau_hi=args.env_tau_hi,
+            limit_steps=args.limit_val_steps,
         )
 
         marker = ""
@@ -2056,6 +2061,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--patch-size", type=int, default=32)
     parser.add_argument("--head-hidden", type=int, default=128)
     parser.add_argument("--d-model", type=int, default=128)
+    parser.add_argument("--limit-val-steps", type=int, default=0)
     parser.add_argument("--head-fourier-k", type=int, default=1,
                         help="residual path uses sin/cos(2 pi k u), k=1..K")
     parser.add_argument("--no-front-conv", action="store_true",
