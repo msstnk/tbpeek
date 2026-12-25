@@ -1418,6 +1418,7 @@ def combined_loss_dense(
     trend_weight: float = 0.5,
     shape_s1_weight: float = 0.5,
     shape_s3_weight: float = 1.0,
+    point_weight: float = 1.0,
 ):
     """Dense (all-position) combined loss.
 
@@ -1430,7 +1431,10 @@ def combined_loss_dense(
     every valid position and reduced as a masked mean over valid
     positions; invalid positions contribute exactly nothing (every
     term is either multiplied by the validity mask or row-selected
-    by it). Returns (total, encoder_nll, mae16, mae64, diag).
+    by it). The point NLL (head curve vs the 64 actual points, per-chunk
+    rho scale) joins at point_weight. Returns (total, encoder_nll,
+    mae16, mae64, diag, point) with point = (point_nll, covered, count)
+    or None.
     """
     x, mask, _last_idx = inputs
     pos_valid, deltas, y16, y64, level_valid, tail, in_steps, horizon = targets
@@ -1445,7 +1449,7 @@ def combined_loss_dense(
         dim=-1,
     )  # [B, P, 2]
     latent = h + encoder.cond_proj(cond)
-    mu, sigma = encoder.head(latent)  # [B, P, num_chunks]
+    mu, sigma, rho = encoder.head(latent)  # [B, P, num_chunks]
 
     safe_sigma = torch.clamp(sigma, min=0.05)
     nll_pos = (
@@ -1468,6 +1472,9 @@ def combined_loss_dense(
     y64f = y64.reshape(bsz * n_pos, -1)[sel]
     valid16 = level_valid[..., 0].reshape(-1)[sel]
     valid64 = level_valid[..., 1].reshape(-1)[sel]
+    rho_pt = torch.clamp(
+        rho.reshape(bsz * n_pos, -1)[sel], min=0.05
+    ).repeat_interleave(16, dim=-1)  # [rows, 64], 16 points per chunk
 
     total = loss0
 
@@ -1479,6 +1486,18 @@ def combined_loss_dense(
     loss16 = _masked_l1(pooled16, y16f, valid16)
     if loss16 is not None:
         total = total + level16_weight * loss16
+
+    point = None
+    if bool(valid64.any()):
+        err = (values - y64f).abs()[valid64]
+        rho_v = rho_pt[valid64]
+        loss_point = (err / rho_v + torch.log(2.0 * rho_v)).mean()
+        total = total + point_weight * loss_point
+        point = (
+            float(loss_point.detach()),
+            int((err <= 2.0 * rho_v).sum()),
+            err.numel(),
+        )
 
     loss_trend = None
     if bool(valid64.any()):
@@ -1504,6 +1523,7 @@ def combined_loss_dense(
         float(loss16.detach()) if loss16 is not None else None,
         float(loss_main.detach()) if loss_main is not None else None,
         diag,
+        point,
     )
 
 
@@ -1519,14 +1539,16 @@ def evaluate(
     trend_weight: float = 0.5,
     shape_s1_weight: float = 0.5,
     shape_s3_weight: float = 1.0,
+    point_weight: float = 1.0,
 ):
-    """Returns (combined val loss, encoder NLL, mae16, mae64, diag).
+    """Returns (combined val loss, encoder NLL, mae16, mae64, diag, point).
 
     The loader yields dense spans (a fixed set, see
     TFEventsDenseDataset's deterministic mode); every batch is
     scored with combined_loss_dense over all valid positions.
     mae16 / mae64 are the head MAEs at the 16 and 64 levels
-    (floats or None). diag is (loss_s1, loss_s3, loss_trend,
+    (floats or None). point is (mean point NLL, point coverage of
+    |y - yhat| <= 2 rho) or None. diag is (loss_s1, loss_s3, loss_trend,
     rough) averaged over the batches that had valid 64-level
     samples, with rough the per-width (pred, tgt) pairs for
     widths 1, 3, 9, or None.
@@ -1542,9 +1564,13 @@ def evaluate(
     diag_sum = [0.0, 0.0, 0.0]
     rough_sum = [[0.0, 0.0] for _ in range(3)]
     diag_count = 0
+    pt_nll_sum = 0.0
+    pt_nll_count = 0
+    pt_hit = 0
+    pt_n = 0
     for batch in loader:
         inputs, targets = _unpack_dense_batch(batch, device, batch_cfg)
-        total, nll0, mae16, mae64, diag = combined_loss_dense(
+        total, nll0, mae16, mae64, diag, point = combined_loss_dense(
             encoder,
             head,
             inputs,
@@ -1554,6 +1580,7 @@ def evaluate(
             trend_weight=trend_weight,
             shape_s1_weight=shape_s1_weight,
             shape_s3_weight=shape_s3_weight,
+            point_weight=point_weight,
         )
         total_sum += total.item()
         nll_sum += nll0
@@ -1563,6 +1590,11 @@ def evaluate(
         if mae64 is not None:
             mae64_sum += mae64
             mae64_count += 1
+        if point is not None:
+            pt_nll_sum += point[0]
+            pt_nll_count += 1
+            pt_hit += point[1]
+            pt_n += point[2]
         if diag is not None:
             diag_sum[0] += diag[0]
             diag_sum[1] += diag[1]
@@ -1587,6 +1619,7 @@ def evaluate(
         (mae16_sum / mae16_count if mae16_count else None),
         (mae64_sum / mae64_count if mae64_count else None),
         diag_avg,
+        (pt_nll_sum / pt_nll_count, pt_hit / pt_n) if pt_n else None,
     )
 
 
@@ -1737,7 +1770,7 @@ def train(args: argparse.Namespace) -> None:
         for step, batch in enumerate(train_loader, start=1):
             optimizer.zero_grad(set_to_none=True)
             d_inputs, d_targets = _unpack_dense_batch(batch, device, batch_cfg)
-            loss, _, _, _, _ = combined_loss_dense(
+            loss, *_ = combined_loss_dense(
                 model,
                 head_run,
                 d_inputs,
@@ -1747,6 +1780,7 @@ def train(args: argparse.Namespace) -> None:
                 trend_weight=args.trend_weight,
                 shape_s1_weight=args.shape_s1_weight,
                 shape_s3_weight=args.shape_s3_weight,
+                point_weight=args.w_point,
             )
 
             if not torch.isfinite(loss):
@@ -1772,7 +1806,7 @@ def train(args: argparse.Namespace) -> None:
 
         scheduler.step()
         train_loss = running_loss / len(train_loader)
-        val_loss, val_nll, val_mae16, val_mae64, val_diag = evaluate(
+        val_loss, val_nll, val_mae16, val_mae64, val_diag, val_point = evaluate(
             model,
             head_run,
             val_loader,
@@ -1783,6 +1817,7 @@ def train(args: argparse.Namespace) -> None:
             trend_weight=args.trend_weight,
             shape_s1_weight=args.shape_s1_weight,
             shape_s3_weight=args.shape_s3_weight,
+            point_weight=args.w_point,
         )
 
         marker = ""
@@ -1799,6 +1834,10 @@ def train(args: argparse.Namespace) -> None:
             return f"{v:.4f}" if v is not None else "n/a"
 
         mae_str = f"Val head MAE 16: {_fmt(val_mae16)} 64: {_fmt(val_mae64)}"
+        mae_str += (
+            f" | Val point NLL: {_fmt(val_point[0] if val_point else None)} "
+            f"coverage(2rho): {_fmt(val_point[1] if val_point else None)}"
+        )
         if val_diag is not None:
             rough_parts = []
             for name, (rp, rt) in zip(("s1", "s3", "s9"), val_diag[3]):
@@ -1909,6 +1948,13 @@ def parse_args() -> argparse.Namespace:
         default=1.0,
         help="Weight of the width-3 roughness matching term (same "
         "statistic after a 3-tap moving-average smoothing). 0 disables it",
+    )
+    parser.add_argument(
+        "--w-point",
+        type=float,
+        default=1.0,
+        help="Weight of the point NLL (Laplace NLL of the 64 actual "
+        "points around the head curve, per-chunk rho scale). 0 disables it",
     )
     parser.add_argument("--max-patches", type=int, default=256)
     parser.add_argument(

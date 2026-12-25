@@ -6,7 +6,9 @@ from tfevents files (no training cache involved) and writes one PNG per
 series -- history, true future, the encoder's 4 chunk levels with the
 +/-2 sigma band, and the head's 64-point curve -- plus a stdout summary
 line per series (tag, length, true vs predicted mean |diff| of the
-future). Intended for eyeballing a new export against known series
+future). When the encoder ONNX has a "rho" output, the band is the head curve
++/- 2 rho per 16-point chunk and its empirical coverage of the true
+future (64 segment means) is printed. Intended for eyeballing a new export against known series
 before deploying it, and for comparing model variants on the same
 samples.
 
@@ -209,7 +211,21 @@ def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool):
     hv = np.asarray(hvals["values"], dtype=np.float64).reshape(-1)
     head_vals = mean + scale * (tail_ref + hv)
 
+    rho_band = None
+    if "rho" in vals:
+        # rho is per chunk in the normalized frame; 16 head points per chunk
+        rho = np.asarray(vals["rho"], dtype=np.float64).reshape(-1)
+        rho_pt = np.repeat(rho, 64 // CHUNKS) * scale
+        lo, hi = head_vals - BAND_K * rho_pt, head_vals + BAND_K * rho_pt
+        # true future as 64 segment means (the training target's form)
+        edges = np.linspace(0, horizon, 65).astype(int)
+        seg = np.array(
+            [future[edges[i] : max(edges[i + 1], edges[i] + 1)].mean() for i in range(64)]
+        )
+        rho_band = (lo, hi, float(np.mean((seg >= lo) & (seg <= hi))))
+
     return {
+        "rho_band": rho_band,
         "total": total,
         "horizon": horizon,
         "split": split,
@@ -299,19 +315,26 @@ def main() -> None:
         ax.plot(hx, prefix, color="#888", lw=0.7, label="history")
         fx = np.arange(split, split + horizon)
         ax.plot(fx, future, color="#1a7f37", lw=0.9, label="true future")
+        rb = r["rho_band"]
         for c in range(CHUNKS):
             x0 = split + c * horizon / CHUNKS
             x1 = split + (c + 1) * horizon / CHUNKS
-            ax.fill_between(
-                [x0, x1], [r["lows"][c]] * 2, [r["highs"][c]] * 2,
-                color="#d29922", alpha=0.18, lw=0,
-            )
+            if rb is None:
+                ax.fill_between(
+                    [x0, x1], [r["lows"][c]] * 2, [r["highs"][c]] * 2,
+                    color="#d29922", alpha=0.18, lw=0,
+                )
             ax.plot([x0, x1], [r["levels"][c]] * 2, color="#d29922", lw=1.6)
         ax.plot(
             [], [], color="#d29922", lw=1.6,
-            label="encoder 4 chunks (+/-2 sigma)",
+            label="encoder 4 chunks" + ("" if rb else " (+/-2 sigma)"),
         )
         hxx = split + (np.arange(64) + 0.5) * horizon / 64
+        if rb is not None:
+            ax.fill_between(
+                hxx, rb[0], rb[1], color="#d29922", alpha=0.18, lw=0,
+                label="head +/-2 rho",
+            )
         ax.plot(hxx, r["head"], color="#bc4c00", lw=1.1, label="head 64")
         ax.axvline(split, color="#444", lw=0.6, ls="--")
         ax.set_title(f"{tag}  len={length} split={split} horizon={horizon}")
@@ -333,6 +356,8 @@ def main() -> None:
             f"    n={length}  true future mean|diff|={true_md:.6g}  "
             f"head curve mean|diff|={pred_md:.6g}"
         )
+        if rb is not None:
+            print(f"    +/-2 rho band coverage of true future (64 segments): {rb[2]:.3f}")
 
 
 if __name__ == "__main__":

@@ -98,25 +98,32 @@ class TransformerBlock(nn.Module):
 
 
 class PredictionHead(nn.Module):
-    """(mu, sigma) prediction head using RMSNorm -> SwiGLU -> Linear(bias=True)."""
+    """(mu, sigma, rho) prediction head using RMSNorm -> SwiGLU -> Linear(bias=True).
+
+    sigma is the Laplace scale of the chunk-mean deltas; rho is the
+    per-chunk Laplace scale of the actual points around the head curve.
+    """
 
     def __init__(self, d_model: int, num_chunks: int) -> None:
         super().__init__()
         self.norm = RMSNorm(d_model)
         self.swiglu = SwiGLU(d_model, d_model * 2, dropout=0.0)
-        self.proj = nn.Linear(d_model, 2 * num_chunks, bias=True)
+        self.proj = nn.Linear(d_model, 3 * num_chunks, bias=True)
 
         # Initialize bias so initial sigma is ~1.0 to prevent NLL gradient explosion early in training
         with torch.no_grad():
             self.proj.bias[:num_chunks].zero_()
-            self.proj.bias[num_chunks:].fill_(0.5413)  # softplus(0.5413) ~= 1.0
+            self.proj.bias[num_chunks:].fill_(0.5413)  # sigma and rho: softplus(0.5413) ~= 1.0
 
-    def forward(self, h_last: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, h_last: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.swiglu(self.norm(h_last))
         out = self.proj(x)
-        mu, raw_sigma = out.chunk(2, dim=-1)
+        mu, raw_sigma, raw_rho = out.chunk(3, dim=-1)
         sigma = F.softplus(raw_sigma) + 1e-6
-        return mu, sigma
+        rho = F.softplus(raw_rho) + 1e-6
+        return mu, sigma, rho
 
 
 class TrendPredictor(nn.Module):
@@ -197,9 +204,10 @@ class TrendPredictor(nn.Module):
             in_steps: [B] (float32, exact number of valid input steps)
             horizon_steps: [B] (float32, target prediction horizon in steps)
         Returns:
-            (mu, sigma, latent): mu [B, num_chunks] per-chunk mean deltas and
-            sigma [B, num_chunks] Laplace scales, exactly as the original
-            head produced; latent [B, d_model] is the conditioned last-patch
+            (mu, sigma, rho, latent): mu [B, num_chunks] per-chunk mean
+            deltas, sigma [B, num_chunks] Laplace scales of those deltas,
+            rho [B, num_chunks] Laplace scales of the actual points around
+            the head curve; latent [B, d_model] is the conditioned last-patch
             representation, exported so a separate refiner model can
             progressively double the prediction resolution.
         """
@@ -214,8 +222,8 @@ class TrendPredictor(nn.Module):
         cond = torch.stack([log_in, log_horizon], dim=-1)  # [B, 2]
         h_last = h_last + self.cond_proj(cond)
 
-        mu, sigma = self.head(h_last)
-        return mu, sigma, h_last
+        mu, sigma, rho = self.head(h_last)
+        return mu, sigma, rho, h_last
 
     def encode_all(
         self,
@@ -537,6 +545,7 @@ def export_onnx(
         "horizon_steps": {0: "batch_size"},
         "mu": {0: "batch_size"},
         "sigma": {0: "batch_size"},
+        "rho": {0: "batch_size"},
         "latent": {0: "batch_size"},
     }
     if not fixed_seq_len:
@@ -557,7 +566,7 @@ def export_onnx(
         opset_version=17,
         do_constant_folding=True,
         input_names=["x", "mask", "last_idx", "in_steps", "horizon_steps"],
-        output_names=["mu", "sigma", "latent"],
+        output_names=["mu", "sigma", "rho", "latent"],
         dynamic_axes=dynamic_axes,
         dynamo=False,
     )
