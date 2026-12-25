@@ -237,6 +237,8 @@ class TrendPredictor(nn.Module):
         self,
         x: torch.Tensor,
         mask: torch.Tensor,
+        seg_id: torch.Tensor | None = None,
+        pos_in_seg: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Trunk forward: patch embedding + transformer blocks.
 
@@ -244,23 +246,46 @@ class TrendPredictor(nn.Module):
         [B, S, d_model], before the conditioning projection and
         the prediction head. forward() reads a single position
         (last_idx) out of this; dense (all-position) training reads
-        every position. The computation is exactly the one
-        forward() performed inline, so forward() is unchanged.
+        every position. With seg_id / pos_in_seg None the
+        computation is exactly the one forward() performed inline.
+
+        Packed rows (seg_id [B, S] int, -1 = no segment; pos_in_seg
+        [B, S] segment-local patch index): several series share a
+        row, and each behaves as if it were alone -- attention is
+        restricted to the same segment, the position embedding is
+        indexed by the segment-local position, and the causal front
+        conv does not read taps from another segment (patch
+        boundaries are segment boundaries, so the tap mask is
+        constant over a patch except right after a boundary).
         """
         bsz, seq_len, patch_size, channels = x.shape
 
         x_seq = x.reshape(bsz, seq_len * patch_size, channels).transpose(1, 2)
-        x_seq = F.pad(x_seq, (self.conv_kernel_size - 1, 0))
-        x_seq = self.front_conv(x_seq)
+        k = self.conv_kernel_size
+        x_seq = F.pad(x_seq, (k - 1, 0))
+        if seg_id is None:
+            x_seq = self.front_conv(x_seq)
+            pos = self.pos_embed[:, :seq_len, :]
+        else:
+            sp = seg_id.repeat_interleave(patch_size, dim=1)  # [B, T]
+            spw = F.pad(sp, (k - 1, 0), value=-2).unfold(1, k, 1)  # [B, T, k]
+            same = (spw == sp.unsqueeze(-1)) & (sp >= 0).unsqueeze(-1)
+            win = x_seq.unfold(2, k, 1)  # [B, C, T, k]
+            w = self.front_conv.weight.squeeze(1)  # [C, k]
+            x_seq = (win * same.unsqueeze(1) * w[None, :, None, :]).sum(-1)
+            x_seq = x_seq + self.front_conv.bias[None, :, None]
+            pos = self.pos_embed[0][pos_in_seg]
         x_patched = x_seq.transpose(1, 2).reshape(bsz, seq_len, patch_size * channels)
 
-        h = self.patch_embed(x_patched) + self.pos_embed[:, :seq_len, :]
+        h = self.patch_embed(x_patched) + pos
 
         h = self.embed_dropout(h)
 
         causal = self.causal_mask[:, :, :seq_len, :seq_len]
         eye = self.eye_mask[:, :, :seq_len, :seq_len]
         key_mask = mask.unsqueeze(1).unsqueeze(2)
+        if seg_id is not None:
+            key_mask = key_mask & (seg_id.unsqueeze(2) == seg_id.unsqueeze(1)).unsqueeze(1)
         attn_mask = (causal & key_mask) | eye
 
         for block in self.blocks:
