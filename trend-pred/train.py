@@ -353,6 +353,28 @@ def instance_norm_scale(values: np.ndarray) -> float:
     return scale
 
 
+ORIGIN_SCALE_WINDOW = 512
+
+
+def origin_scale(values: np.ndarray) -> tuple[float, float]:
+    """(scale_local, scale_global) of the origin frame of a prefix.
+
+    scale_global is instance_norm_scale(prefix). scale_local is the
+    p90 - p10 of the last min(L, 512) points, falling back to that
+    window's std, then to scale_global. The frame's mean stays the
+    full-prefix mean; per-patch causal frames are unchanged.
+    """
+    glob = instance_norm_scale(values)
+    w = values[-ORIGIN_SCALE_WINDOW:]
+    p90, p10 = np.percentile(w, [90.0, 10.0])
+    loc = float(p90 - p10)
+    if loc == 0.0:
+        loc = float(np.std(w))
+    if loc == 0.0:
+        loc = glob
+    return loc, glob
+
+
 # ---------------------------------------------------------------------------
 # Numba acceleration for the per-sample construction hot path.
 #
@@ -894,6 +916,29 @@ def _packed_gather(batch, device):
     return {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
 
+def _local_scale(pts_flat, bc, Lc, glob):
+    """Torch twin of origin_scale()[0] for a chunk of positions: prefix
+    = Lc points from flat offset bc, glob = their scale_global [Kc]."""
+    t = torch.arange(ORIGIN_SCALE_WINDOW, device=pts_flat.device)
+    n = torch.clamp(Lc, max=ORIGIN_SCALE_WINDOW)
+    valid = t[None, :] < n[:, None]
+    v = pts_flat[bc[:, None] + (Lc[:, None] - 1 - t).clamp(min=0)]
+    vs = torch.where(valid, v, torch.full_like(v, float("inf"))).sort(-1).values
+
+    def pct(q):  # linear interpolation, as np.percentile
+        pos = q * (n - 1).double()
+        lo = pos.floor().long()
+        hi = pos.ceil().long()
+        f = pos - lo
+        return vs.gather(1, lo[:, None])[:, 0] * (1 - f) + vs.gather(1, hi[:, None])[:, 0] * f
+
+    rng_ = pct(0.9) - pct(0.1)
+    zero = torch.zeros_like(v)
+    mean = torch.where(valid, v, zero).sum(-1) / n
+    std = (torch.where(valid, (v - mean[:, None]) ** 2, zero).sum(-1) / n).sqrt()
+    return torch.where(rng_ > 0, rng_, torch.where(std > 0, std, glob))
+
+
 def _pos_frame(pts_flat, bc, Lc, hc, Sc, mc, sc, nc, t_k, kc):
     """Shared by build_packed_batch and _env_inclusion for one chunk of
     positions: returns (framed, tail_ref, fut_len, eb). framed(idx) reads
@@ -929,7 +974,7 @@ def build_packed_batch(
     that frame). Returns (inputs, targets): inputs = (x, mask,
     seg_id, pos_in_seg); targets = (g, deltas, y16, y64,
     level_valid, tail, in_steps, horizon, env_lo, env_hi,
-    env_valid, weight, yraw, wraw) over the K listed positions.
+    env_valid, weight, yraw, wraw, log_scale_ratio) over the K listed positions.
     """
     b = _packed_gather(batch, device)
     pts = b["pts"].double()
@@ -977,11 +1022,13 @@ def build_packed_batch(
 
     kc = torch.arange(nc + 1, device=device)
     k16, k64 = (torch.arange(n + 1, device=device) for n in (16, 64))
-    out = {n: [] for n in ("deltas", "y16", "y64", "tail", "elo", "ehi", "ene", "yraw", "wraw")}
+    out = {n: [] for n in ("deltas", "y16", "y64", "tail", "elo", "ehi", "ene", "yraw", "wraw", "lsr")}
     for a in range(0, K, pos_chunk):
         sl = slice(a, min(a + pos_chunk, K))
         Lc, hc, Sc, bc = L[sl], h[sl], S[sl], base[sl]
-        mc, sc = mean_g[sl, None], scale_g[sl, None]
+        sloc = _local_scale(pts_flat, bc, Lc, scale_g[sl])
+        out["lsr"].append(torch.log(sloc / scale_g[sl]))
+        mc, sc = mean_g[sl, None], sloc[:, None]
 
         framed, tail_ref, fut_len, eb = _pos_frame(
             pts_flat, bc, Lc, hc, Sc, mc, sc, nc, t_k, kc
@@ -1043,6 +1090,7 @@ def build_packed_batch(
         b["weight"],
         f("yraw"),
         f("wraw"),
+        f("lsr"),
     )
     return inputs, targets
 
@@ -1082,7 +1130,8 @@ def _env_inclusion(
     for a in range(0, g.shape[0], pos_chunk):
         sl = slice(a, min(a + pos_chunk, g.shape[0]))
         Lc, hc, Sc, bc = L[sl], h[sl], S[sl], base[sl]
-        mc, sc = mean_g[sl, None], scale_g[sl, None]
+        mc = mean_g[sl, None]
+        sc = _local_scale(pts_flat, bc, Lc, scale_g[sl])[:, None]
 
         framed, tail_ref, fut_len, eb = _pos_frame(
             pts_flat, bc, Lc, hc, Sc, mc, sc, nc, t_k, kc
@@ -1162,6 +1211,7 @@ def combined_loss_packed(
         weight,
         yraw,
         wraw,
+        log_scale_ratio,
     ) = targets
 
     h = encoder.encode_all(x, mask, seg_id, pos_in_seg)
@@ -1169,9 +1219,10 @@ def combined_loss_packed(
         [
             torch.log(torch.clamp(in_steps, min=1.0)),
             torch.log(torch.clamp(horizon, min=1.0)),
+            log_scale_ratio,
         ],
         dim=-1,
-    )  # [K, 2]
+    )  # [K, 3]
     latent = h.reshape(-1, h.shape[-1])[g] + encoder.cond_proj(cond)
     mu, sigma, env_lo, env_hi = encoder.head(latent)  # mu [K, nc], sigma [K, 16]
 

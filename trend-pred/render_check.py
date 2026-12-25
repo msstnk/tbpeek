@@ -28,16 +28,16 @@ the deployed tbpeek frontend:
   causal frame of the prefix (patch j normalized by the mean and
   the p90 - p10 scale -- fallbacks: pop std, then 1.0 -- of the
   points up to its own end). The tail reference, the head tail and
-  the restore below use the origin frame: the full-prefix mean /
-  scale (the last patch's frame), norm = clip((v - mean) / scale,
+  the restore below use the origin frame: the full-prefix mean and the
+  p90 - p10 scale of the last min(n, 512) points (train.origin_scale), norm = clip((v - mean) / scale,
   -10, 10).
 - encoder input x: [1, 256, 32, 2] patch-major; channels per point are
   [value, clip(diff of value, -10, 10) with diff[0] = 0];
   zero padding. mask [1, 256] bool for patches < ceil(n / 32);
   last_idx = num_patches - 1; in_steps = float32(n);
-  horizon_steps = float32(horizon).
+  horizon_steps = float32(horizon); log_scale_ratio as above.
 - the encoder declares exactly the inputs x / mask / last_idx /
-  in_steps / horizon_steps; the value channel carries the
+  in_steps / horizon_steps / log_scale_ratio (= log(scale / full-prefix scale)); the value channel carries the
   per-patch-framed prefix itself.
 - restore: tailK = max(1, min(n, max(1, horizon // 8))); tailRef = mean
   of the last tailK normalized prefix values; chunk level[c] =
@@ -84,7 +84,7 @@ from train import (
     MAX_ABS_VALUE,
     causal_patch_frames,
     _apply_patch_frames,
-    instance_norm_scale,
+    origin_scale,
     load_tfevents_series,
 )
 
@@ -111,12 +111,12 @@ def load_series(data_dir: Path) -> tuple[list[tuple[Path, str, np.ndarray]], int
 def build_input(prefix: np.ndarray, horizon: int):
     """Encoder feeds for one prefix. Returns (feeds, norm, mean,
     scale) where norm / mean / scale are the ORIGIN frame
-    (full-prefix statistics = the last patch's frame) used for
+    (full-prefix mean, scale of the last min(L, 512) points) used for
     the tail reference, the head tail and the restore; the value
     channel itself is built from the per-patch causal frame."""
     n = len(prefix)
     mean = float(np.mean(prefix))
-    scale = instance_norm_scale(prefix)
+    scale, scale_global = origin_scale(prefix)
     norm = np.clip((prefix.astype(np.float64) - mean) / scale, -10.0, 10.0)
     means, patch_scales = causal_patch_frames(prefix, PATCH)
     base = _apply_patch_frames(prefix, means, patch_scales, PATCH)
@@ -137,6 +137,7 @@ def build_input(prefix: np.ndarray, horizon: int):
         "last_idx": np.array([num_patches - 1], dtype=np.int64),
         "in_steps": np.array([n], dtype=np.float32),
         "horizon_steps": np.array([horizon], dtype=np.float32),
+        "log_scale_ratio": np.array([math.log(scale / scale_global)], dtype=np.float32),
     }
     return feeds, norm, mean, scale
 

@@ -173,8 +173,8 @@ class TrendPredictor(nn.Module):
             ]
         )
 
-        # Conditioning embedding for [log(in_steps), log(horizon_steps)]
-        self.cond_proj = nn.Linear(2, d_model, bias=True)
+        # Conditioning embedding for [log(in_steps), log(horizon_steps), log(scale_local / scale_global)]
+        self.cond_proj = nn.Linear(3, d_model, bias=True)
         self.head = PredictionHead(d_model=d_model, num_chunks=num_chunks)
 
         causal = torch.tril(torch.ones(max_patches, max_patches, dtype=torch.bool))
@@ -193,6 +193,7 @@ class TrendPredictor(nn.Module):
         last_idx: torch.Tensor,
         in_steps: torch.Tensor,
         horizon_steps: torch.Tensor,
+        log_scale_ratio: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         """
         Args:
@@ -203,6 +204,8 @@ class TrendPredictor(nn.Module):
             last_idx: [B] (int64, index of last valid patch)
             in_steps: [B] (float32, exact number of valid input steps)
             horizon_steps: [B] (float32, target prediction horizon in steps)
+            log_scale_ratio: [B] (float32, log of the origin frame's recent-window
+                scale over its full-prefix scale)
         Returns:
             (mu, sigma, env_lo, env_hi, latent): mu [B, num_chunks]
             per-chunk mean deltas, sigma [B, 16] Laplace scales of the
@@ -219,7 +222,7 @@ class TrendPredictor(nn.Module):
 
         log_in = torch.log(torch.clamp(in_steps.to(x.dtype), min=1.0))
         log_horizon = torch.log(torch.clamp(horizon_steps.to(x.dtype), min=1.0))
-        cond = torch.stack([log_in, log_horizon], dim=-1)  # [B, 2]
+        cond = torch.stack([log_in, log_horizon, log_scale_ratio.to(x.dtype)], dim=-1)  # [B, 3]
         h_last = h_last + self.cond_proj(cond)
 
         mu, sigma, env_lo, env_hi = self.head(h_last)
@@ -477,12 +480,15 @@ def export_onnx(
         [float(seq_len * model.patch_size) * 0.2], dtype=torch.float32, device=device
     )
 
+    dummy_log_ratio = torch.zeros(1, dtype=torch.float32, device=device)
+
     dynamic_axes = {
         "x": {0: "batch_size"},
         "mask": {0: "batch_size"},
         "last_idx": {0: "batch_size"},
         "in_steps": {0: "batch_size"},
         "horizon_steps": {0: "batch_size"},
+        "log_scale_ratio": {0: "batch_size"},
         "mu": {0: "batch_size"},
         "sigma": {0: "batch_size"},
         "env_lo": {0: "batch_size"},
@@ -501,12 +507,13 @@ def export_onnx(
             dummy_last_idx,
             dummy_in_steps,
             dummy_horizon_steps,
+            dummy_log_ratio,
         ),
         str(output_path),
         export_params=True,
         opset_version=17,
         do_constant_folding=True,
-        input_names=["x", "mask", "last_idx", "in_steps", "horizon_steps"],
+        input_names=["x", "mask", "last_idx", "in_steps", "horizon_steps", "log_scale_ratio"],
         output_names=["mu", "sigma", "env_lo", "env_hi", "latent"],
         dynamic_axes=dynamic_axes,
         dynamo=False,
