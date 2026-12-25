@@ -579,6 +579,7 @@ def causal_patch_normalize(values: np.ndarray, patch_size: int) -> np.ndarray:
 # positions: the deployed forecaster is always asked for a horizon
 # of 25% of the input points, and only positions whose prefix is at
 # least one patch (32 points) long are valid.
+NUM_CHUNKS = 4  # TrendHead / 16- and 64-level targets assume 4 chunks
 DENSE_HORIZON_RATIO = 0.25
 DENSE_MIN_IN_LEN = 32
 
@@ -1055,58 +1056,10 @@ def _env_inclusion(
     return hit, n, width, n_w
 
 
-def _smooth_width(v: torch.Tensor, width: int) -> torch.Tensor:
-    """Moving average along the last dim with edge replication."""
-    if width == 1:
-        return v
-    pad = width // 2
-    padded = torch.nn.functional.pad(v, (pad, pad), mode="replicate")
-    return torch.nn.functional.avg_pool1d(
-        padded.unsqueeze(1), kernel_size=width, stride=1
-    ).squeeze(1)
-
-
-def _roughness(v: torch.Tensor) -> torch.Tensor:
-    """Per-sample mean absolute first difference along the last dim."""
-    return (v[..., 1:] - v[..., :-1]).abs().mean(dim=-1)
-
-
 def _wmean(v, w):
     """Weighted mean of v (broadcast against w) with no host sync;
     exactly 0 when every weight is 0."""
     return (v * w).sum() / w.sum().clamp(min=1.0)
-
-
-def _shape_terms(pred, target, w):
-    """Shape terms at the 64-point level.
-
-    L_s1 is the per-position diff-MAE: the mean L1 between the
-    predicted curve's first differences and the target's, per
-    sample, averaged over the samples valid at this level (weight
-    w, float 0/1). It prices every step position individually -- a
-    step predicted at the wrong position costs twice, once where it
-    is missing and once where it lands. L_s3 is the L1 between the
-    per-sample roughness (mean |first difference|) of the
-    predicted curve and the target's after width-3 smoothing,
-    averaged the same way. Width 9 is diagnostic only (returned,
-    not a loss): at that scale a statistic is phase-insensitive,
-    so the low-frequency shape is supervised position-exactly by
-    the trend loss instead.
-    Returns (loss_s1, loss_s3, rough) as tensors (0 when no sample
-    is valid), rough = ((pred, tgt), ...) for widths 1, 3, 9.
-    """
-    d_pred = pred[..., 1:] - pred[..., :-1]
-    d_tgt = target[..., 1:] - target[..., :-1]
-    loss_s1 = _wmean((d_pred - d_tgt).abs().mean(dim=-1), w)
-    rough = []
-    loss_s3 = None
-    for width in (1, 3, 9):
-        a_pred = _roughness(_smooth_width(pred, width))
-        a_tgt = _roughness(_smooth_width(target, width))
-        rough.append((_wmean(a_pred.detach(), w), _wmean(a_tgt.detach(), w)))
-        if width == 3:
-            loss_s3 = _wmean((a_pred - a_tgt).abs(), w)
-    return loss_s1, loss_s3, tuple(rough)
 
 
 def _masked_l1(pred, target, w):
@@ -1126,8 +1079,6 @@ def combined_loss_packed(
     phi_pinv,
     level16_weight: float = 0.5,
     trend_weight: float = 0.5,
-    shape_s1_weight: float = 0.5,
-    shape_s3_weight: float = 1.0,
     sigma16_weight: float = 1.0,
     env_weight: float = 1.0,
     env_tau_lo: float = 0.05,
@@ -1217,9 +1168,6 @@ def combined_loss_packed(
     loss_trend = _masked_l1(trend, trend_target, valid64)
     total = total + trend_weight * loss_trend
 
-    loss_s1, loss_s3, rough = _shape_terms(values, y64f, valid64)
-    total = total + shape_s1_weight * loss_s1 + shape_s3_weight * loss_s3
-
     # has: valid-row counts per term [16-level, 64-level, envelope]; each
     # term above is a mean over exactly these rows, so evaluate weights by them
     has = torch.stack([valid16.sum(), valid64.sum(), ev.sum()])
@@ -1229,7 +1177,7 @@ def combined_loss_packed(
         d(loss_env),
         (env_lo.detach(), env_hi.detach()) if want_env else None,
     )
-    diag = (d(loss_s1), d(loss_s3), d(loss_trend), rough)
+    diag = (d(loss_trend),)
     return (total, d(loss0), d(loss16), d(loss_main), diag, aux, has)
 
 
@@ -1243,8 +1191,6 @@ def evaluate(
     batch_cfg,
     level16_weight: float = 0.5,
     trend_weight: float = 0.5,
-    shape_s1_weight: float = 0.5,
-    shape_s3_weight: float = 1.0,
     sigma16_weight: float = 1.0,
     env_weight: float = 1.0,
     env_tau_lo: float = 0.05,
@@ -1259,17 +1205,15 @@ def evaluate(
     mae16 / mae64 are the head MAEs at the 16 and 64 levels
     (floats or None). env is (mean L_sigma16, mean L_env, point
     inclusion rate, mean envelope width in frame units) or None
-    (inclusion / width from _env_inclusion). diag is (loss_s1, loss_s3, loss_trend,
-    rough) averaged over the batches that had valid 64-level
-    samples, with rough the per-width (pred, tgt) pairs for
-    widths 1, 3, 9, or None.
+    (inclusion / width from _env_inclusion). diag is (loss_trend,) averaged over the
+    batches that had
+    valid 64-level samples, or None.
     """
     encoder.eval()
     head.eval()
     z = lambda: torch.zeros((), dtype=torch.float64, device=device)
     nll_sum = mae16_sum = mae64_sum = s16_sum = env_sum = z()
-    diag_sum = [z(), z(), z()]
-    rough_sum = [[z(), z()] for _ in range(3)]
+    diag_sum = [z()]
     has_sum = torch.zeros(3, dtype=torch.float64, device=device)
     pt = torch.zeros(4, dtype=torch.float64, device=device)  # hit, n, width, n_w
     nb = 0
@@ -1289,8 +1233,6 @@ def evaluate(
             phi_pinv,
             level16_weight=level16_weight,
             trend_weight=trend_weight,
-            shape_s1_weight=shape_s1_weight,
-            shape_s3_weight=shape_s3_weight,
             sigma16_weight=sigma16_weight,
             env_weight=env_weight,
             env_tau_lo=env_tau_lo,
@@ -1309,11 +1251,7 @@ def evaluate(
         s16_sum = s16_sum + aux[0].double() * c[0]
         env_sum = env_sum + aux[1].double() * c[2]
         has_sum += c
-        for i in range(3):
-            diag_sum[i] = diag_sum[i] + diag[i].double() * c[1]
-        for i, (rp, rt) in enumerate(diag[3]):
-            rough_sum[i][0] = rough_sum[i][0] + rp.double() * c[1]
-            rough_sum[i][1] = rough_sum[i][1] + rt.double() * c[1]
+        diag_sum[0] = diag_sum[0] + diag[0].double() * c[1]
         pt += torch.stack(_env_inclusion(
             batch,
             device,
@@ -1332,7 +1270,6 @@ def evaluate(
             s16_sum,
             env_sum,
             *diag_sum,
-            *[t for r in rough_sum for t in r],
             *has_sum,
             wnb,
             *pt,
@@ -1341,9 +1278,7 @@ def evaluate(
     *vals, wnb, pt_hit, pt_n, w_sum, w_n = vals
     if wnb == 0:
         raise ValueError("Validation produced no real positions (empty val set).")
-    nll, m16, m64, s16, env, d0, d1, d2, *rest = vals
-    rough = rest[:6]
-    n16, n64, nev = rest[6:9]
+    nll, m16, m64, s16, env, d2, n16, n64, nev = vals
     # rebuild the total from exactly pooled terms (each averaged over its own
     # valid rows), mirroring combined_loss_packed
     r = lambda x, n: x / n if n else 0.0
@@ -1354,19 +1289,8 @@ def evaluate(
         + sigma16_weight * r(s16, n16)
         + env_weight * r(env, nev)
         + trend_weight * r(d2, n64)
-        + shape_s1_weight * r(d0, n64)
-        + shape_s3_weight * r(d1, n64)
     )
-    diag_avg = (
-        (
-            d0 / n64,
-            d1 / n64,
-            d2 / n64,
-            tuple((rough[2 * i] / n64, rough[2 * i + 1] / n64) for i in range(3)),
-        )
-        if n64
-        else None
-    )
+    diag_avg = (d2 / n64,) if n64 else None
     return (
         tot,
         nll / wnb,
@@ -1409,7 +1333,7 @@ def train(args: argparse.Namespace) -> None:
         [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else None
     )
     # shortest series with one valid position (must match PackedDataset)
-    min_length = max(DENSE_MIN_IN_LEN, args.patch_size) + args.num_chunks
+    min_length = max(DENSE_MIN_IN_LEN, args.patch_size) + NUM_CHUNKS
     cache_dir = None
     if not args.no_cache:
         # scan parameters in the key: concurrent runs with different
@@ -1441,7 +1365,7 @@ def train(args: argparse.Namespace) -> None:
         positions=args.packed_positions,
         patch_size=args.patch_size,
         max_patches=args.max_patches,
-        num_chunks=args.num_chunks,
+        num_chunks=NUM_CHUNKS,
     )
     train_dataset = PackedDataset(
         train_series,
@@ -1470,7 +1394,7 @@ def train(args: argparse.Namespace) -> None:
     batch_cfg = dict(
         patch_size=args.patch_size,
         max_patches=args.max_patches,
-        num_chunks=args.num_chunks,
+        num_chunks=NUM_CHUNKS,
         min_points_per_chunk=args.min_points_per_chunk,
     )
     loader_kw = dict(
@@ -1488,8 +1412,6 @@ def train(args: argparse.Namespace) -> None:
         sampler=EpochSampler(val_dataset.steps, fixed_epoch=0),
         **loader_kw,
     )
-    if args.num_chunks != 4:  # TrendHead / 16- and 64-level targets assume 4 chunks
-        raise ValueError("--num-chunks must be 4")
     if not 0.0 < args.env_tau_lo < args.env_tau_hi < 1.0:
         raise ValueError("need 0 < --env-tau-lo < --env-tau-hi < 1")
     model = TrendPredictor(
@@ -1500,10 +1422,8 @@ def train(args: argparse.Namespace) -> None:
         n_heads=8,
         n_layers=5,
         ffn_mult=2,
-        conv_kernel_size=5,
-        num_chunks=args.num_chunks,
+        num_chunks=NUM_CHUNKS,
         dropout=0.1,
-        front_conv=not args.no_front_conv,
     ).to(device)
     head = TrendHead(
         latent_dim=args.d_model,
@@ -1567,8 +1487,6 @@ def train(args: argparse.Namespace) -> None:
                 phi_pinv,
                 level16_weight=args.level16_weight,
                 trend_weight=args.trend_weight,
-                shape_s1_weight=args.shape_s1_weight,
-                shape_s3_weight=args.shape_s3_weight,
                 sigma16_weight=args.w_sigma16,
                 env_weight=args.w_env,
                 env_tau_lo=args.env_tau_lo,
@@ -1610,8 +1528,6 @@ def train(args: argparse.Namespace) -> None:
             batch_cfg,
             level16_weight=args.level16_weight,
             trend_weight=args.trend_weight,
-            shape_s1_weight=args.shape_s1_weight,
-            shape_s3_weight=args.shape_s3_weight,
             sigma16_weight=args.w_sigma16,
             env_weight=args.w_env,
             env_tau_lo=args.env_tau_lo,
@@ -1623,8 +1539,7 @@ def train(args: argparse.Namespace) -> None:
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience_counter = 0
-            # cfg keeps the model-shape args (--d-model, --head-fourier-k,
-            # --no-front-conv, ...) so a checkpoint can be rebuilt alone
+            # cfg keeps the model-shape args (--d-model, --head-fourier-k, ...) so a checkpoint can be rebuilt alone
             # primitives only, so torch.load(weights_only=True) keeps working
             cfg = {k: v if isinstance(v, (bool, int, float, str, type(None))) else str(v) for k, v in vars(args).items()}
             torch.save({"state": model.state_dict(), "cfg": cfg}, pt_path)
@@ -1650,21 +1565,8 @@ def train(args: argparse.Namespace) -> None:
             f"incl {_fmt(e2)} | width {_fmtw(e3)}",
         ]
 
-        if val_diag is not None:
-            for i, (name, (rp, rt)) in enumerate(zip(("s1", "s3", "s9"), val_diag[3])):
-                ratio = rp / rt if rt > 0 else 0.0
-                lead = "  rough  " if i == 0 else "         "
-                lines.append(
-                    f"{lead}{name}: {ratio:.2f} (pred {rp:.4f} / tgt {rt:.4f})"
-                )
-            lines.append(
-                f"  shape s1: {val_diag[0]:.4f}  s3: {val_diag[1]:.4f}    "
-                f"trend: {val_diag[2]:.4f}    "
-                f"LR: {scheduler.get_last_lr()[0]:.6f}"
-            )
-        else:
-            lines.append("  rough  n/a")
-            lines.append(f"  shape n/a    LR: {scheduler.get_last_lr()[0]:.6f}")
+        trend_s = f"{val_diag[0]:.4f}" if val_diag is not None else "n/a"
+        lines.append(f"  trend: {trend_s}    LR: {scheduler.get_last_lr()[0]:.6f}")
         logger.info("\n".join(lines))
 
         if args.patience > 0 and patience_counter >= args.patience:
@@ -1726,11 +1628,6 @@ def parse_args() -> argparse.Namespace:
         help="residual path uses sin/cos(2 pi k u), k=1..K (0..4; 8 is Nyquist)",
     )
     parser.add_argument(
-        "--no-front-conv",
-        action="store_true",
-        help="bypass the encoder's causal depthwise front conv",
-    )
-    parser.add_argument(
         "--min-points-per-chunk",
         type=int,
         default=2,
@@ -1750,21 +1647,6 @@ def parse_args() -> argparse.Namespace:
         help="Weight of the trend term (L1 between the head's trend and "
         "the target's least-squares projection onto the cosine basis). "
         "0 disables it",
-    )
-    parser.add_argument(
-        "--shape-s1-weight",
-        type=float,
-        default=0.5,
-        help="Weight of the width-1 diff-MAE term (per-position L1 "
-        "between the predicted and target first differences at 64 "
-        "points). 0 disables it",
-    )
-    parser.add_argument(
-        "--shape-s3-weight",
-        type=float,
-        default=1.0,
-        help="Weight of the width-3 roughness matching term (same "
-        "statistic after a 3-tap moving-average smoothing). 0 disables it",
     )
     parser.add_argument(
         "--w-sigma16",
@@ -1793,12 +1675,6 @@ def parse_args() -> argparse.Namespace:
         help="Quantile of the envelope upper edge; higher = wider band",
     )
     parser.add_argument("--max-patches", type=int, default=256)
-    parser.add_argument(
-        "--num-chunks",
-        type=int,
-        default=4,
-        help="Number of chunks to split the horizon into",
-    )
     parser.add_argument("--packed-rows", type=int, default=128)
     parser.add_argument("--packed-positions", type=int, default=24576)
     parser.add_argument("--anchor-head-prob", type=float, default=0.2)

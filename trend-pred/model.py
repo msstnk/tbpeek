@@ -146,31 +146,15 @@ class TrendPredictor(nn.Module):
         n_heads: int = 8,
         n_layers: int = 5,
         ffn_mult: int = 2,
-        conv_kernel_size: int = 5,
         num_chunks: int = 4,
         dropout: float = 0.1,
-        front_conv: bool = True,
     ) -> None:
         super().__init__()
         self.patch_size = patch_size
         self.in_channels = in_channels
         self.max_patches = max_patches
         self.d_model = d_model
-        self.conv_kernel_size = conv_kernel_size
         self.num_chunks = num_chunks
-
-        # front_conv=False: no conv module at all (identity front end)
-        self.front_conv = (
-            nn.Conv1d(
-                in_channels=in_channels,
-                out_channels=in_channels,
-                kernel_size=conv_kernel_size,
-                groups=in_channels,
-                bias=True,
-            )
-            if front_conv
-            else None
-        )
 
         self.patch_embed = nn.Linear(patch_size * in_channels, d_model, bias=False)
         self.pos_embed = nn.Parameter(torch.randn(1, max_patches, d_model) * 0.02)
@@ -261,37 +245,18 @@ class TrendPredictor(nn.Module):
         [B, S] segment-local patch index): several series share a
         row, and each behaves as if it were alone -- attention is
         restricted to the same segment, the position embedding is
-        indexed by the segment-local position, and the causal front
-        conv does not read taps from another segment (patch
-        boundaries are segment boundaries, so the tap mask is
-        constant over a patch except right after a boundary).
+        indexed by the segment-local position.
         """
         bsz, seq_len, patch_size, channels = x.shape
         if seq_len > self.max_patches:
             raise ValueError(f"seq_len {seq_len} exceeds max_patches {self.max_patches}")
 
-        x_seq = x.reshape(bsz, seq_len * patch_size, channels).transpose(1, 2)
-        k = self.conv_kernel_size
-        if self.front_conv is None:  # no conv: nothing to pad or tap-mask
-            pos = (
-                self.pos_embed[:, :seq_len, :]
-                if seg_id is None
-                else self.pos_embed[0][pos_in_seg]
-            )
-        elif seg_id is None:
-            x_seq = self.front_conv(F.pad(x_seq, (k - 1, 0)))
-            pos = self.pos_embed[:, :seq_len, :]
-        else:
-            x_seq = F.pad(x_seq, (k - 1, 0))
-            sp = seg_id.repeat_interleave(patch_size, dim=1)  # [B, T]
-            spw = F.pad(sp, (k - 1, 0), value=-2).unfold(1, k, 1)  # [B, T, k]
-            same = (spw == sp.unsqueeze(-1)) & (sp >= 0).unsqueeze(-1)
-            win = x_seq.unfold(2, k, 1)  # [B, C, T, k]
-            w = self.front_conv.weight.squeeze(1)  # [C, k]
-            x_seq = (win * same.unsqueeze(1) * w[None, :, None, :]).sum(-1)
-            x_seq = x_seq + self.front_conv.bias[None, :, None]
-            pos = self.pos_embed[0][pos_in_seg]
-        x_patched = x_seq.transpose(1, 2).reshape(bsz, seq_len, patch_size * channels)
+        pos = (
+            self.pos_embed[:, :seq_len, :]
+            if seg_id is None
+            else self.pos_embed[0][pos_in_seg]
+        )
+        x_patched = x.reshape(bsz, seq_len, patch_size * channels)
 
         h = self.patch_embed(x_patched) + pos
 
