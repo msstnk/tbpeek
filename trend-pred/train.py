@@ -1280,52 +1280,76 @@ def _roughness(v: torch.Tensor) -> torch.Tensor:
     return (v[..., 1:] - v[..., :-1]).abs().mean(dim=-1)
 
 
-def _shape_terms(pred, target, valid):
+def _wmean(v, w):
+    """Weighted mean of v (broadcast against w) with no host sync;
+    exactly 0 when every weight is 0."""
+    return (v * w).sum() / w.sum().clamp(min=1.0)
+
+
+def _shape_terms(pred, target, w):
     """Shape terms at the 64-point level.
 
     L_s1 is the per-position diff-MAE: the mean L1 between the
     predicted curve's first differences and the target's, per
-    sample, averaged over the samples valid at this level. It
-    prices every step position individually -- a step predicted
-    at the wrong position costs twice, once where it is missing
-    and once where it lands. L_s3 is the L1 between the
+    sample, averaged over the samples valid at this level (weight
+    w, float 0/1). It prices every step position individually -- a
+    step predicted at the wrong position costs twice, once where it
+    is missing and once where it lands. L_s3 is the L1 between the
     per-sample roughness (mean |first difference|) of the
     predicted curve and the target's after width-3 smoothing,
     averaged the same way. Width 9 is diagnostic only (returned,
     not a loss): at that scale a statistic is phase-insensitive,
     so the low-frequency shape is supervised position-exactly by
     the trend loss instead.
-    Returns (loss_s1, loss_s3, rough) with the losses as tensors
-    and rough = (pred, tgt) float pairs for widths 1, 3, 9, or
-    None when no sample is valid at this level.
+    Returns (loss_s1, loss_s3, rough) as tensors (0 when no sample
+    is valid), rough = ((pred, tgt), ...) for widths 1, 3, 9.
     """
-    if not bool(valid.any()):
-        return None
     d_pred = pred[..., 1:] - pred[..., :-1]
     d_tgt = target[..., 1:] - target[..., :-1]
-    loss_s1 = (d_pred - d_tgt).abs().mean(dim=-1)[valid].mean()
+    loss_s1 = _wmean((d_pred - d_tgt).abs().mean(dim=-1), w)
     rough = []
     loss_s3 = None
     for width in (1, 3, 9):
         a_pred = _roughness(_smooth_width(pred, width))
         a_tgt = _roughness(_smooth_width(target, width))
         rough.append(
-            (float(a_pred[valid].detach().mean()), float(a_tgt[valid].detach().mean()))
+            (_wmean(a_pred.detach(), w), _wmean(a_tgt.detach(), w))
         )
         if width == 3:
-            loss_s3 = (a_pred - a_tgt).abs()[valid].mean()
+            loss_s3 = _wmean((a_pred - a_tgt).abs(), w)
     return loss_s1, loss_s3, tuple(rough)
 
 
-def _masked_l1(pred, target, valid):
-    """Per-sample mean L1 averaged over valid samples; None if none."""
-    if not bool(valid.any()):
-        return None
-    return (pred - target).abs().mean(dim=-1)[valid].mean()
+def _masked_l1(pred, target, w):
+    """Per-sample mean L1 averaged over valid samples (weight w)."""
+    return _wmean((pred - target).abs().mean(dim=-1), w)
 
 
 def _clip10(a):
     return torch.clamp(a, -10.0, 10.0)
+
+
+def _select_positions(span_len, n_pos, patch_size, max_patches, num_chunks):
+    """CPU (numpy) row selection for the dense loss: the flat
+    (sample * max_patches + position) indices of the supervised
+    positions, in row-major order -- the same set build_dense_batch
+    marks valid (position rule + the clipped-horizon fallback at
+    the deepest position that fits num_chunks), computed on the
+    host so the GPU never needs nonzero()."""
+    p = np.arange(max_patches)
+    L = patch_size * (p + 1)
+    h = np.round(DENSE_HORIZON_RATIO * L).astype(np.int64)
+    sel = []
+    for b, (sl, n) in enumerate(zip(span_len.tolist(), n_pos.tolist())):
+        m = p < n
+        valid = (L >= DENSE_MIN_IN_LEN) & (L + h <= sl) & (h >= num_chunks) & m
+        if not valid.any():
+            fits = (L >= DENSE_MIN_IN_LEN) & (L + num_chunks <= sl) & m
+            valid = np.zeros_like(valid)
+            if fits.any():
+                valid[np.nonzero(fits)[0][-1]] = True
+        sel.append(b * max_patches + np.nonzero(valid)[0])
+    return np.concatenate(sel).astype(np.int64)
 
 
 def build_dense_batch(raw, device, patch_size, max_patches, num_chunks,
@@ -1341,6 +1365,9 @@ def build_dense_batch(raw, device, patch_size, max_patches, num_chunks,
     of pos_chunk to bound the [B, chunk, horizon] working tensors.
     Returns (inputs, targets) as combined_loss_dense expects.
     """
+    sel_np = _select_positions(raw[1].numpy(), raw[2].numpy(), patch_size,
+                               max_patches, num_chunks)
+    sel = torch.from_numpy(sel_np).to(device, non_blocking=True)
     span, span_len, n_pos, means, scales = [
         t.to(device, non_blocking=True) for t in raw
     ]
@@ -1463,7 +1490,8 @@ def build_dense_batch(raw, device, patch_size, max_patches, num_chunks,
     # env targets span +/-20 (clipped points minus tail_ref): never clipped
     env_valid = env_ne & valid[..., None]
     targets = (valid, zf(deltas), zf(y16), zf(y64), level_valid, zf(tail),
-               in_steps, horizon, env_lo.float(), env_hi.float(), env_valid)
+               in_steps, horizon, env_lo.float(), env_hi.float(), env_valid,
+               sel)
     return inputs, targets
 
 
@@ -1485,7 +1513,7 @@ def _env_inclusion(raw, device, env_pred, targets, patch_size, max_patches,
     span = span.double()
     env_lo, env_hi = env_pred
     pos_valid, in_steps, horizon, env_valid = (
-        targets[0], targets[6], targets[7], targets[-1],
+        targets[0], targets[6], targets[7], targets[10],
     )
     bsz, P = pos_valid.shape
     ps = patch_size
@@ -1558,14 +1586,15 @@ def combined_loss_dense(
     y16 around its parent chunk level cumsum(mu), scale sigma[16],
     at sigma16_weight) and L_env (pinball loss of the per-chunk
     min / max envelope, quantiles env_tau_lo / env_tau_hi, at
-    env_weight). Returns (total, delta_l1, mae16, mae64, diag, aux)
-    with aux = (loss_sigma16, loss_env, env_pred) (None entries when
-    nothing is valid; env_pred = (env_lo, env_hi) [B, P, chunks] only
-    with want_env).
+    env_weight). Returns (total, delta_l1, mae16, mae64, diag, aux, has),
+    all values detached 0-d tensors (no host sync): aux =
+    (loss_sigma16, loss_env, env_pred) with env_pred = (env_lo,
+    env_hi) [B, P, chunks] only with want_env; has = float [3] flags
+    (level16 / level64 / envelope term had a valid row).
     """
     x, mask, _last_idx = inputs
     (pos_valid, deltas, y16, y64, level_valid, tail, in_steps, horizon,
-     env_lo_t, env_hi_t, env_valid) = targets
+     env_lo_t, env_hi_t, env_valid, sel) = targets
     bsz, n_pos = pos_valid.shape
 
     h = encoder.encode_all(x, mask)
@@ -1580,93 +1609,64 @@ def combined_loss_dense(
     mu, sigma, env_lo, env_hi = encoder.head(latent)  # mu [B, P, nc], sigma [B, P, 16]
 
     nll_pos = (deltas - mu).abs().mean(dim=-1)  # [B, P]
-    n_valid = pos_valid.sum().clamp(min=1)
-    loss0 = (nll_pos * pos_valid).sum() / n_valid
+    loss0 = _wmean(nll_pos, pos_valid.to(nll_pos.dtype))
 
-    # The head runs only on the valid positions (invalid rows would be
-    # masked out of every term anyway).
-    rows = bsz * n_pos
-    sel = pos_valid.reshape(rows).nonzero().squeeze(1)
-    values, trend, _residual = head(
-        latent.reshape(rows, -1)[sel],
-        mu.reshape(rows, -1)[sel],
-        tail.reshape(rows, -1)[sel],
-    )
+    # The head runs only on the supervised rows `sel` (built on the
+    # host, so nothing here syncs). Every term below is a weighted
+    # mean; a term with no valid row is exactly 0.
     rows = sel.numel()
-    y16f = y16.reshape(bsz * n_pos, -1)[sel]
-    y64f = y64.reshape(bsz * n_pos, -1)[sel]
-    valid16 = level_valid[..., 0].reshape(-1)[sel]
-    valid64 = level_valid[..., 1].reshape(-1)[sel]
+    flat = lambda t: t.reshape(bsz * n_pos, -1)[sel]
+    values, trend, _residual = head(flat(latent), flat(mu), flat(tail))
+    y16f = flat(y16)
+    y64f = flat(y64)
+    valid16 = flat(level_valid[..., 0:1]).squeeze(-1).float()
+    valid64 = flat(level_valid[..., 1:2]).squeeze(-1).float()
 
     total = loss0
 
     loss_main = _masked_l1(values, y64f, valid64)
-    if loss_main is not None:
-        total = total + loss_main
+    total = total + loss_main
 
     pooled16 = values.view(rows, 16, 4).mean(dim=-1)
     loss16 = _masked_l1(pooled16, y16f, valid16)
-    if loss16 is not None:
-        total = total + level16_weight * loss16
+    total = total + level16_weight * loss16
 
     # sigma16: each sub-chunk's level around its parent chunk's level
-    loss_sigma16 = None
-    if bool(valid16.any()):
-        mu_sel = mu.reshape(bsz * n_pos, -1)[sel]
-        center16 = torch.cumsum(mu_sel, dim=-1).repeat_interleave(
-            y16f.shape[-1] // mu_sel.shape[-1], dim=-1
-        )
-        s16 = torch.clamp(sigma.reshape(bsz * n_pos, -1)[sel], min=0.05)
-        nll16 = torch.log(2.0 * s16) + (y16f - center16).abs() / s16
-        loss_sigma16 = nll16[valid16].mean()
-        total = total + sigma16_weight * loss_sigma16
+    mu_sel = flat(mu)
+    center16 = torch.cumsum(mu_sel, dim=-1).repeat_interleave(
+        y16f.shape[-1] // mu_sel.shape[-1], dim=-1
+    )
+    s16 = torch.clamp(flat(sigma), min=0.05)
+    nll16 = torch.log(2.0 * s16) + (y16f - center16).abs() / s16
+    loss_sigma16 = _wmean(nll16.mean(dim=-1), valid16)
+    total = total + sigma16_weight * loss_sigma16
 
     # envelope: pinball on the per-chunk min / max (tail_ref-relative)
-    nc = env_lo.shape[-1]
-    ev = env_valid.reshape(bsz * n_pos, nc)[sel]
-    loss_env = None
-    if bool(ev.any()):
-        elo = env_lo.reshape(bsz * n_pos, nc)[sel]
-        ehi = env_hi.reshape(bsz * n_pos, nc)[sel]
-        u_lo = env_lo_t.reshape(bsz * n_pos, nc)[sel] - elo
-        u_hi = env_hi_t.reshape(bsz * n_pos, nc)[sel] - ehi
-        pin = lambda u, tau: u * (tau - (u < 0).to(u.dtype))
-        loss_env = (
-            (pin(u_lo, env_tau_lo) + pin(u_hi, env_tau_hi)) / 2.0
-        )[ev].mean()
-        total = total + env_weight * loss_env
+    ev = flat(env_valid).float()
+    u_lo = flat(env_lo_t) - flat(env_lo)
+    u_hi = flat(env_hi_t) - flat(env_hi)
+    pin = lambda u, tau: u * (tau - (u < 0).to(u.dtype))
+    loss_env = _wmean((pin(u_lo, env_tau_lo) + pin(u_hi, env_tau_hi)) / 2.0, ev)
+    total = total + env_weight * loss_env
+
+    trend_target = (y64f @ phi_pinv.T) @ head.phi.T
+    loss_trend = _masked_l1(trend, trend_target, valid64)
+    total = total + trend_weight * loss_trend
+
+    loss_s1, loss_s3, rough = _shape_terms(values, y64f, valid64)
+    total = total + shape_s1_weight * loss_s1 + shape_s3_weight * loss_s3
+
+    # has: which terms had any valid row (evaluate averages only over
+    # the batches where a term exists, as the old None-returns did)
+    has = torch.stack([valid16.sum() > 0, valid64.sum() > 0, ev.sum() > 0]).float()
+    d = lambda t: t.detach()
     aux = (
-        float(loss_sigma16.detach()) if loss_sigma16 is not None else None,
-        float(loss_env.detach()) if loss_env is not None else None,
+        d(loss_sigma16),
+        d(loss_env),
         (env_lo.detach(), env_hi.detach()) if want_env else None,
     )
-
-    loss_trend = None
-    if bool(valid64.any()):
-        trend_target = (y64f @ phi_pinv.T) @ head.phi.T
-        loss_trend = _masked_l1(trend, trend_target, valid64)
-        total = total + trend_weight * loss_trend
-
-    shape = _shape_terms(values, y64f, valid64)
-    diag = None
-    if shape is not None:
-        loss_s1, loss_s3, rough = shape
-        total = total + shape_s1_weight * loss_s1 + shape_s3_weight * loss_s3
-        diag = (
-            float(loss_s1.detach()),
-            float(loss_s3.detach()),
-            float(loss_trend.detach()) if loss_trend is not None else None,
-            rough,
-        )
-
-    return (
-        total,
-        float(loss0.detach()),
-        float(loss16.detach()) if loss16 is not None else None,
-        float(loss_main.detach()) if loss_main is not None else None,
-        diag,
-        aux,
-    )
+    diag = (d(loss_s1), d(loss_s3), d(loss_trend), rough)
+    return (total, d(loss0), d(loss16), d(loss_main), diag, aux, has)
 
 
 @torch.no_grad()
@@ -1701,22 +1701,16 @@ def evaluate(
     """
     encoder.eval()
     head.eval()
-    total_sum = 0.0
-    nll_sum = 0.0
-    mae16_sum = 0.0
-    mae16_count = 0
-    mae64_sum = 0.0
-    mae64_count = 0
-    diag_sum = [0.0, 0.0, 0.0]
-    rough_sum = [[0.0, 0.0] for _ in range(3)]
-    diag_count = 0
-    s16_sum = env_sum = 0.0
-    s16_n = env_n = 0
+    z = lambda: torch.zeros((), dtype=torch.float64, device=device)
+    total_sum = nll_sum = mae16_sum = mae64_sum = s16_sum = env_sum = z()
+    diag_sum = [z(), z(), z()]
+    rough_sum = [[z(), z()] for _ in range(3)]
+    has_sum = torch.zeros(3, dtype=torch.float64, device=device)
     pt_hit = pt_n = w_n = 0
     w_sum = 0.0
     for batch in loader:
         inputs, targets = _unpack_dense_batch(batch, device, batch_cfg)
-        total, nll0, mae16, mae64, diag, aux = combined_loss_dense(
+        total, nll0, mae16, mae64, diag, aux, has = combined_loss_dense(
             encoder,
             head,
             inputs,
@@ -1732,20 +1726,21 @@ def evaluate(
             env_tau_hi=env_tau_hi,
             want_env=True,
         )
-        total_sum += total.item()
-        nll_sum += nll0
-        if mae16 is not None:
-            mae16_sum += mae16
-            mae16_count += 1
-        if mae64 is not None:
-            mae64_sum += mae64
-            mae64_count += 1
-        if aux[0] is not None:
-            s16_sum += aux[0]
-            s16_n += 1
-        if aux[1] is not None:
-            env_sum += aux[1]
-            env_n += 1
+        # Sums of terms are masked by `has` so an absent term (value 0)
+        # does not enter the mean; has_sum counts the batches with it.
+        total_sum = total_sum + total.double()
+        nll_sum = nll_sum + nll0.double()
+        mae16_sum = mae16_sum + mae16.double()
+        mae64_sum = mae64_sum + mae64.double()
+        s16_sum = s16_sum + aux[0].double()
+        env_sum = env_sum + aux[1].double()
+        has_sum += has.double()
+        diag_sum[0] = diag_sum[0] + diag[0].double()
+        diag_sum[1] = diag_sum[1] + diag[1].double()
+        diag_sum[2] = diag_sum[2] + diag[2].double()
+        for i, (rp, rt) in enumerate(diag[3]):
+            rough_sum[i][0] = rough_sum[i][0] + rp.double()
+            rough_sum[i][1] = rough_sum[i][1] + rt.double()
         hit, n, wsum, nw = _env_inclusion(
             batch, device, aux[2], targets, batch_cfg["patch_size"],
             batch_cfg["max_patches"], batch_cfg["num_chunks"],
@@ -1754,33 +1749,34 @@ def evaluate(
         pt_n += n
         w_sum += wsum
         w_n += nw
-        if diag is not None:
-            diag_sum[0] += diag[0]
-            diag_sum[1] += diag[1]
-            diag_sum[2] += diag[2] if diag[2] is not None else 0.0
-            for i, (rp, rt) in enumerate(diag[3]):
-                rough_sum[i][0] += rp
-                rough_sum[i][1] += rt
-            diag_count += 1
+    # one host transfer
+    vals = torch.stack(
+        [total_sum, nll_sum, mae16_sum, mae64_sum, s16_sum, env_sum,
+         *diag_sum, *[t for r in rough_sum for t in r], *has_sum]
+    ).tolist()
+    (tot, nll, m16, m64, s16, env, d0, d1, d2, *rest) = vals
+    rough = rest[:6]
+    n16, n64, nev = rest[6:9]
+    nb = len(loader)
     diag_avg = (
         (
-            diag_sum[0] / diag_count,
-            diag_sum[1] / diag_count,
-            diag_sum[2] / diag_count,
-            tuple((s[0] / diag_count, s[1] / diag_count) for s in rough_sum),
+            d0 / n64,
+            d1 / n64,
+            d2 / n64,
+            tuple((rough[2 * i] / n64, rough[2 * i + 1] / n64) for i in range(3)),
         )
-        if diag_count
+        if n64
         else None
     )
     return (
-        total_sum / len(loader),
-        nll_sum / len(loader),
-        (mae16_sum / mae16_count if mae16_count else None),
-        (mae64_sum / mae64_count if mae64_count else None),
+        tot / nb,
+        nll / nb,
+        (m16 / n16 if n16 else None),
+        (m64 / n64 if n64 else None),
         diag_avg,
         (
-            s16_sum / max(s16_n, 1),
-            env_sum / max(env_n, 1),
+            s16 / max(n16, 1),
+            env / max(nev, 1),
             pt_hit / pt_n,
             w_sum / max(w_n, 1),
         )
@@ -1932,7 +1928,7 @@ def train(args: argparse.Namespace) -> None:
     for epoch in range(1, args.epochs + 1):
         model.train()
         head.train()
-        running_loss = 0.0
+        running_loss = torch.zeros((), device=device)
         for step, batch in enumerate(train_loader, start=1):
             optimizer.zero_grad(set_to_none=True)
             d_inputs, d_targets = _unpack_dense_batch(batch, device, batch_cfg)
@@ -1952,29 +1948,32 @@ def train(args: argparse.Namespace) -> None:
                 env_tau_hi=args.env_tau_hi,
             )
 
-            if not torch.isfinite(loss):
-                raise RuntimeError(
-                    f"Non-finite loss detected at epoch {epoch}, step {step}: {loss.item()}"
-                )
-
             loss.backward()
             torch.nn.utils.clip_grad_norm_(
                 list(model.parameters()) + list(head.parameters()), max_norm=1.0
             )
             optimizer.step()
 
-            running_loss += loss.item()
+            running_loss += loss.detach()
             if step % 100 == 0 or step == len(train_loader):
+                # the only host sync of the loop: a non-finite loss
+                # makes the running sum non-finite, so it is caught
+                # here (at most 100 steps late)
+                running = running_loss.item()
+                if not math.isfinite(running):
+                    raise RuntimeError(
+                        f"Non-finite loss detected by epoch {epoch}, step {step}"
+                    )
                 logger.info(
                     "Epoch %03d step %d/%d | Train loss (running): %.4f",
                     epoch,
                     step,
                     len(train_loader),
-                    running_loss / step,
+                    running / step,
                 )
 
         scheduler.step()
-        train_loss = running_loss / len(train_loader)
+        train_loss = running / len(train_loader)
         val_loss, val_nll, val_mae16, val_mae64, val_diag, val_env = evaluate(
             model,
             head_run,
