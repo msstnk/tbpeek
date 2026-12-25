@@ -82,6 +82,7 @@ ROOT = Path(__file__).resolve().parent  # trend-pred/
 sys.path.insert(0, str(ROOT))
 from train import (
     MAX_ABS_VALUE,
+    causal_patch_frames,
     causal_patch_normalize,
     instance_norm_scale,
 )
@@ -159,8 +160,11 @@ def build_input(prefix: np.ndarray, horizon: int):
     norm = np.clip((prefix.astype(np.float64) - mean) / scale, -10.0, 10.0)
     base = causal_patch_normalize(prefix, PATCH)
     x = np.zeros((MAX_PATCHES * PATCH, 2), dtype=np.float32)
+    # raw point difference over the current patch's scale (matches
+    # train.build_packed_batch)
+    _, patch_scales = causal_patch_frames(prefix, PATCH)
     diffs = np.zeros(n, dtype=np.float64)
-    diffs[1:] = base[1:] - base[:-1]
+    diffs[1:] = np.diff(prefix.astype(np.float64)) / np.repeat(patch_scales, PATCH)[1:n]
     x[:n, 0] = base.astype(np.float32)
     x[:n, 1] = np.clip(diffs, -10.0, 10.0).astype(np.float32)
     x = x.reshape(1, MAX_PATCHES, PATCH, 2)

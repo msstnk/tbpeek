@@ -104,7 +104,8 @@ class PredictionHead(nn.Module):
     scale of each 16-way sub-chunk level around its parent chunk's
     level. env_lo / env_hi are the per-chunk envelope of the future
     raw points, as levels relative to tailRef (same frame as
-    cumsum(mu)); raw linear outputs, no activation.
+    cumsum(mu)). env_lo is a raw linear output; env_hi = env_lo +
+    softplus(raw width), so env_hi >= env_lo by construction.
     """
 
     N_SIGMA = 16
@@ -122,15 +123,16 @@ class PredictionHead(nn.Module):
             # softplus(0.5413) ~= 1.0 keeps early NLL gradients small
             b[num_chunks : num_chunks + self.N_SIGMA].fill_(0.5413)
             b[num_chunks + self.N_SIGMA : 2 * num_chunks + self.N_SIGMA].fill_(-1.0)
-            b[2 * num_chunks + self.N_SIGMA :].fill_(1.0)
+            # softplus(1.8546) ~= 2.0: initial envelope width (was +-1)
+            b[2 * num_chunks + self.N_SIGMA :].fill_(1.8546)
 
     def forward(
         self, h_last: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.swiglu(self.norm(h_last))
         nc = self.num_chunks
-        mu, raw_sigma, env_lo, env_hi = self.proj(x).split([nc, self.N_SIGMA, nc, nc], dim=-1)
-        return mu, F.softplus(raw_sigma) + 1e-6, env_lo, env_hi
+        mu, raw_sigma, env_lo, raw_w = self.proj(x).split([nc, self.N_SIGMA, nc, nc], dim=-1)
+        return mu, F.softplus(raw_sigma) + 1e-6, env_lo, env_lo + F.softplus(raw_w)
 
 
 class TrendPredictor(nn.Module):
@@ -467,16 +469,19 @@ class TrendHead(nn.Module):
         # Per-point local features for the residual MLP: the
         # in-chunk coordinate u = (n + 0.5) / CHUNK_LEN of each of
         # the 64 points (n the point's index within its chunk),
-        # as [u - 0.5, sin(2 pi u), cos(2 pi u)], and the parent
+        # as [u - 0.5, t - 0.5, sin(2 pi u), cos(2 pi u)], and the parent
         # chunk index of each point.
         pts = torch.arange(self.NUM_POINTS)
         local = (pts % self.CHUNK_LEN).to(torch.float32)
         u = (local + 0.5) / self.CHUNK_LEN
         # sin/cos(2 pi k u) for k = 1..fourier_k (k = 1: one harmonic)
-        feats = [u - 0.5]
+        # t = (n + 0.5) / 64: position over the whole horizon, so
+        # chunks with identical levels are not forced to the same shape
+        t = (pts.to(torch.float32) + 0.5) / self.NUM_POINTS
+        feats = [u - 0.5, t - 0.5]
         for kk in range(1, fourier_k + 1):
             feats += [torch.sin(2.0 * math.pi * kk * u), torch.cos(2.0 * math.pi * kk * u)]
-        pos_feat = torch.stack(feats, dim=-1)  # [64, 1 + 2 fourier_k]
+        pos_feat = torch.stack(feats, dim=-1)  # [64, 2 + 2 fourier_k]
         n_pos = pos_feat.shape[-1]
         self.register_buffer("pos_feat", pos_feat, persistent=False)
         self.register_buffer(

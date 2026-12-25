@@ -975,9 +975,15 @@ def build_packed_batch(
     w = _clip10((pts - means[:, j_idx]) / scales[:, j_idx])
     pt_in = in_seg[:, j_idx]
     w = torch.where(pt_in, w, torch.zeros((), dtype=w.dtype, device=device))
-    prev = torch.cat([w[:, :1], w[:, :-1]], dim=1)
+    # diff = raw point difference over the current patch's scale, so it
+    # does not jump where the frame changes at a patch boundary
+    prev = torch.cat([pts[:, :1], pts[:, :-1]], dim=1)
     seg_first = (b["pos_in_seg"][:, j_idx] == 0) & (t_idx % ps == 0) & pt_in
-    diff = torch.where(pt_in & ~seg_first, _clip10(w - prev), torch.zeros_like(w))
+    diff = torch.where(
+        pt_in & ~seg_first,
+        _clip10((pts - prev) / scales[:, j_idx]),
+        torch.zeros_like(w),
+    )
     x = torch.stack([w, diff], dim=-1).reshape(R, P, ps, 2).float()
     inputs = (x, in_seg, seg_id, b["pos_in_seg"])
 
@@ -1262,7 +1268,7 @@ def combined_loss_packed(
     total = total + level16_weight * loss16
 
     # sigma16: each sub-chunk's level around its parent chunk's level
-    mu_sel = mu
+    mu_sel = mu.detach()  # sigma16 trains sigma only; mu is fit by loss0 / level terms
     center16 = torch.cumsum(mu_sel, dim=-1).repeat_interleave(
         y16f.shape[-1] // mu_sel.shape[-1], dim=-1
     )
@@ -1664,8 +1670,11 @@ def train(args: argparse.Namespace) -> None:
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience_counter = 0
-            torch.save(model.state_dict(), pt_path)
-            torch.save(head.state_dict(), head_pt_path)
+            # cfg keeps the model-shape args (--d-model, --head-fourier-k,
+            # --no-front-conv, ...) so a checkpoint can be rebuilt alone
+            cfg = vars(args)
+            torch.save({"state": model.state_dict(), "cfg": cfg}, pt_path)
+            torch.save({"state": head.state_dict(), "cfg": cfg}, head_pt_path)
             marker = " *best*"
         else:
             patience_counter += 1
@@ -1721,9 +1730,11 @@ def train(args: argparse.Namespace) -> None:
     )
     optimizer.zero_grad(set_to_none=True)  # grads are CUDA-graph outputs
     model.__dict__.pop("encode_all", None)  # drop the compiled override
-    model.load_state_dict(torch.load(pt_path, map_location="cpu", weights_only=True))
+    model.load_state_dict(
+        torch.load(pt_path, map_location="cpu", weights_only=True)["state"]
+    )
     head.load_state_dict(
-        torch.load(head_pt_path, map_location="cpu", weights_only=True)
+        torch.load(head_pt_path, map_location="cpu", weights_only=True)["state"]
     )
     model_cpu = model.to("cpu")
     head_cpu = head.to("cpu")
