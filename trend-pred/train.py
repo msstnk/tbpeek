@@ -581,6 +581,7 @@ def causal_patch_normalize(values: np.ndarray, patch_size: int) -> np.ndarray:
 # least one patch (32 points) long are valid.
 NUM_CHUNKS = 4  # TrendHead / 16- and 64-level targets assume 4 chunks
 DENSE_HORIZON_RATIO = 0.25
+SIGMA_PTS = 64  # max raw points per sub-chunk in the sigma NLL
 DENSE_MIN_IN_LEN = 32
 
 
@@ -901,7 +902,7 @@ def build_packed_batch(
     that frame). Returns (inputs, targets): inputs = (x, mask,
     seg_id, pos_in_seg); targets = (g, deltas, y16, y64,
     level_valid, tail, in_steps, horizon, env_lo, env_hi,
-    env_valid, weight) over the K listed positions.
+    env_valid, weight, yraw, wraw) over the K listed positions.
     """
     b = _packed_gather(batch, device)
     pts = b["pts"].double()
@@ -949,7 +950,7 @@ def build_packed_batch(
 
     kc = torch.arange(nc + 1, device=device)
     k16, k64 = (torch.arange(n + 1, device=device) for n in (16, 64))
-    out = {n: [] for n in ("deltas", "y16", "y64", "tail", "elo", "ehi", "ene")}
+    out = {n: [] for n in ("deltas", "y16", "y64", "tail", "elo", "ehi", "ene", "yraw", "wraw")}
     for a in range(0, K, pos_chunk):
         sl = slice(a, min(a + pos_chunk, K))
         Lc, hc, Sc, bc = L[sl], h[sl], S[sl], base[sl]
@@ -976,6 +977,21 @@ def build_packed_batch(
         out["ehi"].append(torch.stack(ehi, -1))
         out["ene"].append(torch.stack(ene, -1))
         out["y16"].append(seg_means(fc, hc, fut_len, 16, k16) - tail_ref[:, None])
+        # raw future points of each of the 16 sub-chunks (<= SIGMA_PTS evenly
+        # strided ones; each carries weight cnt / n_taken, so the weighted
+        # sum is the all-points sum, exactly so when cnt <= SIGMA_PTS)
+        b16 = torch.minimum((hc[:, None] * k16) // 16, fut_len[:, None])  # [Kc, 17]
+        cnt = b16[:, 1:] - b16[:, :-1]  # [Kc, 16]
+        taken = torch.clamp(torch.minimum(cnt, torch.tensor(SIGMA_PTS, device=device)), min=1)
+        si = torch.arange(SIGMA_PTS, device=device)
+        sub = torch.where(
+            cnt[..., None] > SIGMA_PTS, (si * cnt[..., None]) // SIGMA_PTS, si
+        )  # [Kc, 16, M] offset inside the sub-chunk
+        ok = si < taken[..., None]
+        idx = torch.where(ok, b16[:, :-1, None] + sub, torch.zeros_like(sub))
+        yr = fv.gather(1, idx.flatten(1)).view_as(idx) - tail_ref[:, None, None]
+        out["yraw"].append(yr)
+        out["wraw"].append(ok * (cnt / taken)[..., None])
         out["y64"].append(seg_means(fc, hc, fut_len, 64, k64) - tail_ref[:, None])
         tidx = Lc[:, None] - HEAD_TAIL_LEN + t_tail
         out["tail"].append(framed(tidx) - tail_ref[:, None])
@@ -998,6 +1014,8 @@ def build_packed_batch(
         f("ehi"),
         cat("ene"),
         b["weight"],
+        f("yraw"),
+        f("wraw"),
     )
     return inputs, targets
 
@@ -1099,7 +1117,7 @@ def combined_loss_packed(
     delta_l1, mae16, mae64, diag, aux, has), all values detached 0-d
     tensors (no host sync): aux = (loss_sigma16, loss_env, env_pred)
     with env_pred = (env_lo, env_hi) [K, chunks] only with want_env;
-    has = float [3] valid-row counts (level16 / level64 / envelope).
+    has = float [4] valid-row counts (level16 / level64 / envelope).
     """
     x, mask, seg_id, pos_in_seg = inputs
     (
@@ -1115,6 +1133,8 @@ def combined_loss_packed(
         env_hi_t,
         env_valid,
         weight,
+        yraw,
+        wraw,
     ) = targets
 
     h = encoder.encode_all(x, mask, seg_id, pos_in_seg)
@@ -1151,9 +1171,10 @@ def combined_loss_packed(
     center16 = torch.cumsum(mu_sel, dim=-1).repeat_interleave(
         y16f.shape[-1] // mu_sel.shape[-1], dim=-1
     )
-    s16 = sigma
-    nll16 = torch.log(2.0 * s16) + (y16f - center16).abs() / s16
-    loss_sigma16 = _wmean(nll16.mean(dim=-1), valid16)
+    s16 = sigma[..., None]
+    nll16 = torch.log(2.0 * s16) + (yraw - center16[..., None]).abs() / s16
+    wpt = wraw * valid16[:, None, None]  # per-point weight: sub-chunk size x position
+    loss_sigma16 = _wmean(nll16, wpt)
     total = total + sigma16_weight * loss_sigma16
 
     # envelope: pinball on the per-chunk min / max (tail_ref-relative)
@@ -1168,9 +1189,9 @@ def combined_loss_packed(
     loss_trend = _masked_l1(trend, trend_target, valid64)
     total = total + trend_weight * loss_trend
 
-    # has: valid-row counts per term [16-level, 64-level, envelope]; each
+    # has: valid-row counts per term [16-level, 64-level, envelope, sigma points]; each
     # term above is a mean over exactly these rows, so evaluate weights by them
-    has = torch.stack([valid16.sum(), valid64.sum(), ev.sum()])
+    has = torch.stack([valid16.sum(), valid64.sum(), ev.sum(), wpt.sum()])
     d = lambda t: t.detach()
     aux = (
         d(loss_sigma16),
@@ -1214,7 +1235,7 @@ def evaluate(
     z = lambda: torch.zeros((), dtype=torch.float64, device=device)
     nll_sum = mae16_sum = mae64_sum = s16_sum = env_sum = z()
     diag_sum = [z()]
-    has_sum = torch.zeros(3, dtype=torch.float64, device=device)
+    has_sum = torch.zeros(4, dtype=torch.float64, device=device)
     pt = torch.zeros(4, dtype=torch.float64, device=device)  # hit, n, width, n_w
     nb = 0
     wnb = z()  # total real-position weight (loss0/total are weighted by it)
@@ -1248,7 +1269,7 @@ def evaluate(
         nll_sum = nll_sum + nll0.double() * wb
         mae16_sum = mae16_sum + mae16.double() * c[0]
         mae64_sum = mae64_sum + mae64.double() * c[1]
-        s16_sum = s16_sum + aux[0].double() * c[0]
+        s16_sum = s16_sum + aux[0].double() * c[3]
         env_sum = env_sum + aux[1].double() * c[2]
         has_sum += c
         diag_sum[0] = diag_sum[0] + diag[0].double() * c[1]
@@ -1278,7 +1299,7 @@ def evaluate(
     *vals, wnb, pt_hit, pt_n, w_sum, w_n = vals
     if wnb == 0:
         raise ValueError("Validation produced no real positions (empty val set).")
-    nll, m16, m64, s16, env, d2, n16, n64, nev = vals
+    nll, m16, m64, s16, env, d2, n16, n64, nev, nraw = vals
     # rebuild the total from exactly pooled terms (each averaged over its own
     # valid rows), mirroring combined_loss_packed
     r = lambda x, n: x / n if n else 0.0
@@ -1286,7 +1307,7 @@ def evaluate(
         nll / wnb
         + r(m64, n64)
         + level16_weight * r(m16, n16)
-        + sigma16_weight * r(s16, n16)
+        + sigma16_weight * r(s16, nraw)
         + env_weight * r(env, nev)
         + trend_weight * r(d2, n64)
     )
@@ -1299,7 +1320,7 @@ def evaluate(
         diag_avg,
         (
             (
-                s16 / n16 if n16 else 0.0,
+                s16 / nraw if nraw else 0.0,
                 env / nev if nev else 0.0,
                 pt_hit / pt_n,
                 w_sum / max(w_n, 1),
