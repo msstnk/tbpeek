@@ -225,8 +225,7 @@ class TrendPredictor(nn.Module):
             16 sub-chunk levels around their parent chunk level, env_lo /
             env_hi [B, num_chunks] min / max of the future points per
             chunk (tailRef-relative levels); latent [B, d_model] is the conditioned last-patch
-            representation, exported so a separate refiner model can
-            progressively double the prediction resolution.
+            representation, consumed by the TrendHead.
         """
         h = self.encode_all(x, mask)
 
@@ -311,97 +310,11 @@ class TrendPredictor(nn.Module):
         return h
 
 
-class RefinerModel(nn.Module):
-    """Resolution-multiplying refiner, exported as its own ONNX model.
-
-    Takes the encoder latent and the current prediction as chunk mean
-    *levels* [B, N] (relative to the input tail mean) and returns
-    [B, factor * N] levels. The same model is called repeatedly; it
-    is length-agnostic because every operation is per-chunk or a
-    one-step shift. Children are composed of signed splits around the
-    parent value so their average always equals the parent value:
-    refinement adds shape only and cannot move the coarser
-    prediction. It predicts values only, no distribution: the band
-    stays the encoder's 4-chunk sigma.
-
-    The standard configuration is factor 4 (4 -> 16 -> 64, two
-    calls): each parent produces three splits (d_mid, d_left,
-    d_right) -- the composition of two doubling steps predicted in
-    one call -- and the children are (parent - d_mid - d_left,
-    parent - d_mid + d_left, parent + d_mid - d_right, parent +
-    d_mid + d_right). Factor 2 (4 -> 8 -> 16 -> 32 -> 64) is
-    retained as an alternative: each parent produces one split d
-    and the children are (parent - d, parent + d).
-    """
-
-    def __init__(
-        self, latent_dim: int = 128, hidden_dim: int = 128, factor: int = 4
-    ) -> None:
-        super().__init__()
-        if factor not in (2, 4):
-            raise ValueError(f"factor must be 2 or 4, got {factor}")
-        self.latent_dim = latent_dim
-        self.hidden_dim = hidden_dim
-        self.factor = factor
-        # Per-chunk input: latent ++ [value, prev_value, next_value, center]
-        in_dim = latent_dim + 4
-        self.in_proj = nn.Linear(in_dim, hidden_dim, bias=False)
-        self.norm = RMSNorm(hidden_dim)
-        self.swiglu = SwiGLU(hidden_dim, hidden_dim * 2, dropout=0.0)
-        self.out_proj = nn.Linear(hidden_dim, 1 if factor == 2 else 3, bias=True)
-        # Zero-init so an untrained refiner splits flat (children == parent).
-        with torch.no_grad():
-            self.out_proj.weight.zero_()
-            self.out_proj.bias.zero_()
-
-    def forward(
-        self,
-        latent: torch.Tensor,
-        values: torch.Tensor,
-        pos: torch.Tensor,
-    ) -> torch.Tensor:
-        """
-        Args:
-            latent: [B, latent_dim] encoder latent
-            values: [B, N] chunk mean levels at the current resolution
-            pos: [B, N] center fraction of each chunk within the horizon
-        Returns:
-            [B, factor * N] chunk mean levels at the finer resolution
-        """
-        bsz, n = values.shape
-        v_prev = torch.cat([values[:, :1], values[:, :-1]], dim=1)
-        v_next = torch.cat([values[:, 1:], values[:, -1:]], dim=1)
-        feats = torch.stack([values, v_prev, v_next, pos], dim=-1)  # [B, N, 4]
-        h = torch.cat(
-            [latent.unsqueeze(1).expand(bsz, n, self.latent_dim), feats],
-            dim=-1,
-        )
-        h = self.in_proj(h)
-        h = h + self.swiglu(self.norm(h))
-        d = self.out_proj(h)  # [B, N, 3] (factor 4) or [B, N, 1] (factor 2)
-        if self.factor == 2:
-            d0 = d.squeeze(-1)
-            children = torch.stack([values - d0, values + d0], dim=-1)
-        else:
-            d_mid, d_left, d_right = d.unbind(dim=-1)
-            children = torch.stack(
-                [
-                    values - d_mid - d_left,
-                    values - d_mid + d_left,
-                    values + d_mid - d_right,
-                    values + d_mid + d_right,
-                ],
-                dim=-1,
-            )
-        return children.reshape(bsz, self.factor * n)
-
-
 class TrendHead(nn.Module):
     """One-shot trend + residual head, exported as its own ONNX model.
 
     Emits the full 64-point curve in a single call, decomposed as a
-    low-frequency trend plus a per-point residual, instead of the
-    refiner's repeated splitting:
+    low-frequency trend plus a per-point residual:
 
     - Trend: a cosine basis (K = 7, phi_k(t) = cos(pi * k * t) on
       t_j = (j + 0.5) / 64). Coefficients come from a small MLP on
@@ -426,8 +339,7 @@ class TrendHead(nn.Module):
     The trend's chunk means are L and the residual's chunk means
     are 0, so the composed curve's chunk means equal L exactly:
     the head changes shape only and cannot move the encoder's
-    chunk means, the same guarantee the refiner's pair-mean
-    conservation gave, one level up. Values only, no distribution:
+    chunk means, by construction. Values only, no distribution:
     the band stays the encoder's 4-chunk sigma.
     """
 
@@ -636,41 +548,6 @@ def export_onnx(
     )
 
 
-def export_refiner_onnx(
-    refiner: RefinerModel,
-    output_path: str | Path,
-) -> None:
-    """Exports the refiner with a dynamic chunk-count axis.
-
-    Inputs: latent [B, latent_dim], values [B, N], pos [B, N].
-    Output: values [B, factor * N]. N is dynamic, so the same file
-    serves every refinement step (factor 4: 4 -> 16 -> 64;
-    factor 2: 4 -> 8 -> 16 -> 32 -> 64).
-    """
-    refiner.eval()
-    device = next(refiner.parameters()).device
-    dummy_latent = torch.randn(1, refiner.latent_dim, device=device)
-    dummy_values = torch.randn(1, 4, device=device)
-    dummy_pos = torch.tensor([[0.125, 0.375, 0.625, 0.875]], device=device)
-    torch.onnx.export(
-        refiner,
-        (dummy_latent, dummy_values, dummy_pos),
-        str(output_path),
-        export_params=True,
-        opset_version=17,
-        do_constant_folding=True,
-        input_names=["latent", "values_in", "pos"],
-        output_names=["values"],
-        dynamic_axes={
-            "latent": {0: "batch_size"},
-            "values_in": {0: "batch_size", 1: "num_chunks"},
-            "pos": {0: "batch_size", 1: "num_chunks"},
-            "values": {0: "batch_size", 1: "num_values"},
-        },
-        dynamo=False,
-    )
-
-
 def export_head_onnx(
     head: TrendHead,
     output_path: str | Path,
@@ -680,7 +557,7 @@ def export_head_onnx(
     Inputs: latent [B, latent_dim], mu [B, 4], tail [B, TAIL_LEN].
     Outputs: values, trend, residual, each [B, 64]. The point axis
     is static (the 64-point grid is a contract constant); only the
-    batch axis is dynamic. One call replaces the refiner's chain.
+    batch axis is dynamic.
     """
     head.eval()
     device = next(head.parameters()).device
@@ -706,16 +583,3 @@ def export_head_onnx(
         },
         dynamo=False,
     )
-
-
-def laplace_nll_loss(
-    mu: torch.Tensor,
-    sigma: torch.Tensor,
-    target: torch.Tensor,
-) -> torch.Tensor:
-    """Laplace negative log-likelihood loss (robust to outliers and spikes)."""
-    safe_sigma = torch.clamp(sigma, min=0.05)
-    nll = torch.log(2.0 * safe_sigma) + torch.abs(target - mu) / safe_sigma
-    return nll.mean()
-
-
