@@ -1847,7 +1847,7 @@ def train(args: argparse.Namespace) -> None:
         patch_size=args.patch_size,
         in_channels=2,
         max_patches=args.max_patches,
-        d_model=128,
+        d_model=args.d_model,
         n_heads=8,
         n_layers=5,
         ffn_mult=2,
@@ -1857,7 +1857,7 @@ def train(args: argparse.Namespace) -> None:
         front_conv=not args.no_front_conv,
     ).to(device)
     head = TrendHead(
-        latent_dim=128, hidden_dim=args.head_hidden, fourier_k=args.head_fourier_k
+        latent_dim=args.d_model, hidden_dim=args.head_hidden, fourier_k=args.head_fourier_k
     ).to(device)
     # Compiled views for training/eval only. The raw modules stay the
     # source for the optimizer, checkpoints and ONNX export. The loss
@@ -2055,6 +2055,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--patch-size", type=int, default=32)
     parser.add_argument("--head-hidden", type=int, default=128)
+    parser.add_argument("--d-model", type=int, default=128)
     parser.add_argument("--head-fourier-k", type=int, default=1,
                         help="residual path uses sin/cos(2 pi k u), k=1..K")
     parser.add_argument("--no-front-conv", action="store_true",
