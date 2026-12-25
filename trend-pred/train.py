@@ -1337,7 +1337,7 @@ def evaluate(
     encoder.eval()
     head.eval()
     z = lambda: torch.zeros((), dtype=torch.float64, device=device)
-    total_sum = nll_sum = mae16_sum = mae64_sum = s16_sum = env_sum = z()
+    nll_sum = mae16_sum = mae64_sum = s16_sum = env_sum = z()
     diag_sum = [z(), z(), z()]
     rough_sum = [[z(), z()] for _ in range(3)]
     has_sum = torch.zeros(3, dtype=torch.float64, device=device)
@@ -1350,7 +1350,7 @@ def evaluate(
         nb += 1
         batch = _packed_gather(batch, device)  # one H2D copy, shared below
         inputs, targets = build_packed_batch(batch, device, **batch_cfg)
-        total, nll0, mae16, mae64, diag, aux, has = combined_loss_packed(
+        _, nll0, mae16, mae64, diag, aux, has = combined_loss_packed(
             encoder,
             head,
             inputs,
@@ -1372,7 +1372,6 @@ def evaluate(
         wb = targets[11].double().sum()
         c = has.double()
         wnb = wnb + wb
-        total_sum = total_sum + total.double() * wb
         nll_sum = nll_sum + nll0.double() * wb
         mae16_sum = mae16_sum + mae16.double() * c[0]
         mae64_sum = mae64_sum + mae64.double() * c[1]
@@ -1396,7 +1395,6 @@ def evaluate(
     # one host transfer
     vals = torch.stack(
         [
-            total_sum,
             nll_sum,
             mae16_sum,
             mae64_sum,
@@ -1410,9 +1408,24 @@ def evaluate(
         ]
     ).tolist()
     *vals, wnb, pt_hit, pt_n, w_sum, w_n = vals
-    tot, nll, m16, m64, s16, env, d0, d1, d2, *rest = vals
+    if wnb == 0:
+        raise ValueError("Validation produced no real positions (empty val set).")
+    nll, m16, m64, s16, env, d0, d1, d2, *rest = vals
     rough = rest[:6]
     n16, n64, nev = rest[6:9]
+    # rebuild the total from exactly pooled terms (each averaged over its own
+    # valid rows), mirroring combined_loss_packed
+    r = lambda x, n: x / n if n else 0.0
+    tot = (
+        nll / wnb
+        + r(m64, n64)
+        + level16_weight * r(m16, n16)
+        + sigma16_weight * r(s16, n16)
+        + env_weight * r(env, nev)
+        + trend_weight * r(d2, n64)
+        + shape_s1_weight * r(d0, n64)
+        + shape_s3_weight * r(d1, n64)
+    )
     diag_avg = (
         (
             d0 / n64,
@@ -1424,7 +1437,7 @@ def evaluate(
         else None
     )
     return (
-        tot / wnb,
+        tot,
         nll / wnb,
         (m16 / n16 if n16 else None),
         (m64 / n64 if n64 else None),
