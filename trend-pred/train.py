@@ -216,14 +216,24 @@ def _save_series_cache(
     cache_dir.mkdir(parents=True, exist_ok=True)
     data_p = cache_dir / f"{_CACHE_NAME}.f32"
     index_p = cache_dir / f"{_CACHE_NAME}.json"
-    index_p.unlink(missing_ok=True)
+    # tmp files + os.replace: readers that already mmap the old data keep
+    # their inode, and a crash never leaves a torn file or index
+    tmp_data = data_p.with_name(f"{data_p.name}.{os.getpid()}.tmp")
+    tmp_index = index_p.with_name(f"{index_p.name}.{os.getpid()}.tmp")
     rows, offset = [], 0
-    with data_p.open("wb") as f:
+    with tmp_data.open("wb") as f:
         for s, (d, tag, seg) in zip(series, ids, strict=True):
             f.write(np.ascontiguousarray(s, dtype=np.float32).tobytes())
             rows.append([d, tag, seg, offset, len(s)])
             offset += len(s)
-    index_p.write_text(json.dumps({"fingerprint": fingerprint, "series": rows}))
+        f.flush()
+        os.fsync(f.fileno())
+    with tmp_index.open("w") as f:
+        f.write(json.dumps({"fingerprint": fingerprint, "series": rows, "total": offset}))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_data, data_p)
+    os.replace(tmp_index, index_p)
     logger.info("Saved tfevents cache to: %s (%d series)", data_p, len(rows))
 
 
@@ -239,6 +249,8 @@ def _load_series_cache(
     if diff is not None:
         logger.info("Cache %s rejected: %s. Rescanning.", data_p, diff)
         return None
+    if data_p.stat().st_size != 4 * index["total"]:
+        raise ValueError("cache data/index size mismatch")
     mm = np.memmap(data_p, dtype=np.float32, mode="r")
     series = [mm[o : o + n] for _, _, _, o, n in index["series"]]
     ids = [(d, t, s) for d, t, s, _, _ in index["series"]]
@@ -1477,7 +1489,10 @@ def train(args: argparse.Namespace) -> None:
     min_length = max(DENSE_MIN_IN_LEN, args.patch_size) + args.num_chunks
     cache_dir = None
     if not args.no_cache:
-        key = hashlib.sha1(str(Path(args.logs_dir).resolve()).encode()).hexdigest()[:8]
+        # scan parameters in the key: concurrent runs with different
+        # --tags / --patch-size must not share (and overwrite) one cache
+        key_src = f"{Path(args.logs_dir).resolve()}|{min_length}|{tag_keywords}|{args.max_scalars_per_tag}"
+        key = hashlib.sha1(key_src.encode()).hexdigest()[:8]
         cache_dir = Path(__file__).parent / "data" / ".cache" / key
 
     series, ids = load_tfevents_series(
