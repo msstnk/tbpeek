@@ -122,9 +122,9 @@ class PredictionHead(nn.Module):
 class TrendPredictor(nn.Module):
     def __init__(
         self,
-        patch_size: int = 64,
+        patch_size: int = 32,
         in_channels: int = 3,  # [value, value diff, is_valid]
-        max_patches: int = 160,
+        max_patches: int = 400,
         d_model: int = 128,
         n_heads: int = 8,
         n_layers: int = 5,

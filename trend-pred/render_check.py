@@ -24,9 +24,9 @@ the deployed tbpeek frontend:
   the restore below use the origin frame: the full-prefix mean /
   scale (the last patch's frame), norm = clip((v - mean) / scale,
   -10, 10).
-- encoder input x: [1, 160, 64, 3] patch-major; channels per point are
+- encoder input x: [1, 400, 32, 3] patch-major; channels per point are
   [value, clip(diff of value, -10, 10) with diff[0] = 0, is_valid = 1];
-  zero padding. mask [1, 160] bool for patches < ceil(n / 64);
+  zero padding. mask [1, 400] bool for patches < ceil(n / 32);
   last_idx = num_patches - 1; in_steps = float32(n);
   horizon_steps = float32(horizon).
 - the encoder declares exactly the inputs x / mask / last_idx /
@@ -64,8 +64,8 @@ from pathlib import Path
 
 import numpy as np
 
-PATCH = 64
-MAX_PATCHES = 160
+PATCH = 32
+MAX_PATCHES = 400
 CHUNKS = 4
 MAX_WINDOW = 12800  # evaluation window (last points); 80% = the 10240 input cap
 BAND_K = 2.0

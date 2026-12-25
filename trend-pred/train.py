@@ -722,9 +722,20 @@ if _NUMBA_AVAILABLE:
             for k in range(64):
                 lev64[i, k] = seg[k] - tail_ref
             level_valid[i, 1] = h >= 64 * min_points_per_chunk
-            base = L - tail_len
+            # Origin-frame tail: the last tail_len prefix points in
+            # frame i (a patch is shorter than tail_len, so w would
+            # mix frames); positions before the span start repeat
+            # the first point, as render_check pads.
             for t in range(tail_len):
-                tail[i, t] = w[base + t] - tail_ref
+                idx = L - tail_len + t
+                if idx < 0:
+                    idx = 0
+                x = (span[idx] - mean_i) / scale_i
+                if x > 10.0:
+                    x = 10.0
+                elif x < -10.0:
+                    x = -10.0
+                tail[i, t] = x - tail_ref
 
 
 def _causal_patch_frames_numpy(
@@ -852,9 +863,9 @@ def causal_patch_normalize(values: np.ndarray, patch_size: int) -> np.ndarray:
 # Dense (all-position) training supervises only deployment-shaped
 # positions: the deployed forecaster is always asked for a horizon
 # of 25% of the input points, and only positions whose prefix is at
-# least 20 patches (1280 points) long are valid.
+# least one patch (32 points) long are valid.
 DENSE_HORIZON_RATIO = 0.25
-DENSE_MIN_IN_LEN = 1280
+DENSE_MIN_IN_LEN = 32
 
 
 def _dense_position_targets_numpy(
@@ -958,12 +969,13 @@ def _dense_position_targets_numpy(
             levels[chunks][i] = seg_means(chunks) - tail_ref
             level_valid[i, li] = h >= chunks * min_points_per_chunk
 
-        # Head tail vector: w's last patch before the boundary is
-        # normalized by frame i itself, so this slice is the
-        # origin-frame tail. in_len >= HEAD_TAIL_LEN for every
-        # position (patch_size == HEAD_TAIL_LEN == 64), so no
-        # padding case arises.
-        tail[i] = w[L - HEAD_TAIL_LEN : L] - tail_ref
+        # Head tail vector: the last HEAD_TAIL_LEN prefix points in
+        # frame i, minus the tail reference; positions before the
+        # span start repeat the first point (render_check's padding).
+        tidx = np.maximum(np.arange(L - HEAD_TAIL_LEN, L), 0)
+        tail[i] = (
+            np.clip((span[tidx] - mean_i) / scale_i, -10.0, 10.0) - tail_ref
+        )
 
     return {
         "valid": valid,
@@ -1044,11 +1056,8 @@ def _dense_position_targets(
     Dispatches to the numba kernel when available (see
     USE_NUMBA); _dense_position_targets_numpy is the reference
     implementation (its docstring specifies the construction).
-    The numba path requires patch_size >= HEAD_TAIL_LEN (the
-    dataset asserts patch_size == HEAD_TAIL_LEN); anything else
-    uses the numpy reference.
     """
-    if USE_NUMBA and patch_size >= HEAD_TAIL_LEN:
+    if USE_NUMBA:
         return _dense_position_targets_numba(
             span,
             means,
@@ -1093,9 +1102,9 @@ class TFEventsDenseDataset(Dataset):
 
     Only deployment-shaped positions are supervised: a position
     is valid only when its prefix is at least DENSE_MIN_IN_LEN
-    points (20 patches) long and its 25% horizon fits in the
+    points (1 patch) long and its 25% horizon fits in the
     span. Series shorter than DENSE_MIN_IN_LEN plus that
-    position's horizon (1280 + 320 = 1600 points) cannot contain
+    position's horizon (32 + 8 = 40 points) cannot contain
     even the shallowest valid position and are excluded, so every
     sample has at least one supervised position. Dense positions
     are patch boundaries by construction.
@@ -1117,8 +1126,8 @@ class TFEventsDenseDataset(Dataset):
     def __init__(
         self,
         series_list: list[np.ndarray],
-        patch_size: int = 64,
-        max_patches: int = 160,
+        patch_size: int = 32,
+        max_patches: int = 400,
         num_chunks: int = 4,
         min_horizon_ratio: float = 0.05,
         max_horizon_ratio: float = 0.50,
@@ -1128,11 +1137,6 @@ class TFEventsDenseDataset(Dataset):
         cache_size: int = 2048,
         deterministic: bool = False,
     ) -> None:
-        if patch_size != HEAD_TAIL_LEN:
-            raise ValueError(
-                "Dense positions assume patch_size == HEAD_TAIL_LEN "
-                f"({HEAD_TAIL_LEN}), got patch_size={patch_size}"
-            )
         self.patch_size = patch_size
         self.max_patches = max_patches
         self.max_in_steps = max_patches * patch_size
@@ -1144,6 +1148,8 @@ class TFEventsDenseDataset(Dataset):
         self.min_points_per_chunk = min_points_per_chunk
         self.deterministic = deterministic
 
+        # Shortest series with one valid position: the 1-patch prefix
+        # plus its horizon (a 32-point series has no room for a future).
         min_len = DENSE_MIN_IN_LEN + int(
             round(DENSE_HORIZON_RATIO * DENSE_MIN_IN_LEN)
         )
@@ -1616,7 +1622,7 @@ def train(args: argparse.Namespace) -> None:
     tag_keywords = (
         [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else None
     )
-    min_length = args.min_in_steps + args.num_chunks
+    min_length = args.patch_size  # one patch is the shortest usable prefix
     cache_dir = None if args.no_cache else Path(__file__).parent / "data" / ".cache"
 
     series, _ids = load_tfevents_series(
@@ -1873,7 +1879,7 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="Comma-separated substring filter for tags (empty=all)",
     )
-    parser.add_argument("--patch-size", type=int, default=64)
+    parser.add_argument("--patch-size", type=int, default=32)
     parser.add_argument("--head-hidden", type=int, default=128)
     parser.add_argument(
         "--min-points-per-chunk",
@@ -1911,8 +1917,7 @@ def parse_args() -> argparse.Namespace:
         help="Weight of the width-3 roughness matching term (same "
         "statistic after a 3-tap moving-average smoothing). 0 disables it",
     )
-    parser.add_argument("--min-in-steps", type=int, default=16)
-    parser.add_argument("--max-patches", type=int, default=160)
+    parser.add_argument("--max-patches", type=int, default=400)
     parser.add_argument(
         "--num-chunks",
         type=int,
