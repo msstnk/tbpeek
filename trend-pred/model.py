@@ -435,6 +435,8 @@ class TrendHead(nn.Module):
         self, latent_dim: int = 128, hidden_dim: int = 128, fourier_k: int = 1
     ) -> None:
         super().__init__()
+        if not 0 <= fourier_k <= 4:  # k=8 is Nyquist for 16-point chunks (cos == 0)
+            raise ValueError(f"fourier_k must be in 0..4, got {fourier_k}")
         self.fourier_k = fourier_k
         self.latent_dim = latent_dim
         self.hidden_dim = hidden_dim
@@ -652,7 +654,7 @@ def export_refiner_onnx(
             "latent": {0: "batch_size"},
             "values_in": {0: "batch_size", 1: "num_chunks"},
             "pos": {0: "batch_size", 1: "num_chunks"},
-            "values": {0: "batch_size", 1: "num_chunks_x2"},
+            "values": {0: "batch_size", 1: "num_values"},
         },
         dynamo=False,
     )
