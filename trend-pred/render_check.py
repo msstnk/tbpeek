@@ -83,68 +83,28 @@ sys.path.insert(0, str(ROOT))
 from train import (
     MAX_ABS_VALUE,
     causal_patch_frames,
-    causal_patch_normalize,
+    _apply_patch_frames,
     instance_norm_scale,
+    load_tfevents_series,
 )
-
-SIZE_GUIDANCE = {
-    "scalars": 0,  # 0 = keep every scalar event (no reservoir sampling)
-    "images": 1,
-    "audio": 1,
-    "histograms": 1,
-    "compressedHistograms": 1,
-    "tensors": 1,
-}
 
 
 def load_series(data_dir: Path) -> tuple[list[tuple[Path, str, np.ndarray]], int]:
-    """Read every scalar series under data_dir.
+    """Read every scalar series under data_dir the way train.py does
+    (files merged per run directory, step rewinds split into segments).
 
-    Returns ((file, tag, values float64) list, skipped count). The
-    per-series processing mirrors train.py's _load_single_tfevents_file.
+    Returns ((run dir, tag[#segment], values float64) list, skipped count).
     """
-    from tensorboard.backend.event_processing.event_accumulator import (
-        EventAccumulator,
-    )
-
-    files = sorted(
-        p for p in data_dir.rglob("*") if p.is_file() and "tfevents" in p.name
+    series, ids = load_tfevents_series(
+        data_dir, min_length=MIN_LENGTH, max_scalars_per_tag=0, num_workers=1
     )
     out: list[tuple[Path, str, np.ndarray]] = []
     skipped = 0
-    for ef in files:
-        try:
-            ea = EventAccumulator(str(ef), size_guidance=SIZE_GUIDANCE)
-            ea.Reload()
-        except Exception as e:
-            print(f"warning: failed to load {ef}: {e}", file=sys.stderr)
+    for v, (d, tag, seg) in zip(series, ids):
+        if np.abs(v).max() > MAX_ABS_VALUE or np.std(v) < 1e-8:
+            skipped += 1
             continue
-        for tag in ea.Tags().get("scalars", []):
-            try:
-                events = ea.Scalars(tag)
-            except Exception:
-                skipped += 1
-                continue
-            # Skip series containing non-finite or extreme values.
-            if any(
-                not math.isfinite(e.value) or abs(e.value) > MAX_ABS_VALUE
-                for e in events
-            ):
-                skipped += 1
-                continue
-            events.sort(key=lambda x: (x.step, x.wall_time))
-            dedup: dict[int, float] = {}
-            for e in events:
-                if math.isfinite(e.value):
-                    dedup[e.step] = e.value
-            if len(dedup) < MIN_LENGTH:
-                skipped += 1
-                continue
-            values = np.array(list(dedup.values()), dtype=np.float32)
-            if np.std(values) < 1e-8:
-                skipped += 1
-                continue
-            out.append((ef, tag, values.astype(np.float64)))
+        out.append((Path(d), tag if seg == 0 else f"{tag}#{seg}", v.astype(np.float64)))
     return out, skipped
 
 
@@ -158,11 +118,11 @@ def build_input(prefix: np.ndarray, horizon: int):
     mean = float(np.mean(prefix))
     scale = instance_norm_scale(prefix)
     norm = np.clip((prefix.astype(np.float64) - mean) / scale, -10.0, 10.0)
-    base = causal_patch_normalize(prefix, PATCH)
+    means, patch_scales = causal_patch_frames(prefix, PATCH)
+    base = _apply_patch_frames(prefix, means, patch_scales, PATCH)
     x = np.zeros((MAX_PATCHES * PATCH, 2), dtype=np.float32)
     # raw point difference over the current patch's scale (matches
     # train.build_packed_batch)
-    _, patch_scales = causal_patch_frames(prefix, PATCH)
     diffs = np.zeros(n, dtype=np.float64)
     diffs[1:] = np.diff(prefix.astype(np.float64)) / np.repeat(patch_scales, PATCH)[1:n]
     x[:n, 0] = base.astype(np.float32)
