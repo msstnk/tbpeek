@@ -1977,42 +1977,37 @@ def train(args: argparse.Namespace) -> None:
         def _fmt(v: float | None) -> str:
             return f"{v:.4f}" if v is not None else "n/a"
 
-        mae_str = f"Val head MAE 16: {_fmt(val_mae16)} 64: {_fmt(val_mae64)}"
-        mae_str += (
-            f" | Val sigma16 NLL: {_fmt(val_env[0] if val_env else None)} "
-            f"env pinball: {_fmt(val_env[1] if val_env else None)} "
-            f"| Val env inclusion: {_fmt(val_env[2] if val_env else None)} "
-            f"width: {_fmt(val_env[3] if val_env else None)}"
-        )
+        def _fmtw(v: float | None) -> str:
+            return f"{v:.4g}" if v is not None else "n/a"
+
+        lines = [
+            f"Epoch {epoch:03d}/{args.epochs:03d}{marker}",
+            f"  Train loss: {train_loss:.4f}    Val loss: {val_loss:.4f}",
+            f"  delta L1: {val_nll:.4f}    "
+            f"head MAE 16: {_fmt(val_mae16)} / 64: {_fmt(val_mae64)}",
+            f"  sigma16 NLL: {_fmt(val_env[0] if val_env else None)}    "
+            f"env pinball: {_fmt(val_env[1] if val_env else None)}",
+            f"  env inclusion: {_fmt(val_env[2] if val_env else None)}    "
+            f"width: {_fmtw(val_env[3] if val_env else None)}",
+        ]
         if val_diag is not None:
-            rough_parts = []
-            for name, (rp, rt) in zip(("s1", "s3", "s9"), val_diag[3]):
+            for i, (name, (rp, rt)) in enumerate(
+                zip(("s1", "s3", "s9"), val_diag[3])
+            ):
                 ratio = rp / rt if rt > 0 else 0.0
-                rough_parts.append(f"{name} pred: {rp:.4f} tgt: {rt:.4f} ({ratio:.2f})")
-            shape_str = (
-                "| Val rough "
-                + " ".join(rough_parts)
-                + f" | shape s1: {val_diag[0]:.4f} s3: {val_diag[1]:.4f} "
-                f"trend: {val_diag[2]:.4f}"
+                head = "  rough  " if i == 0 else "         "
+                lines.append(
+                    f"{head}{name}: {ratio:.2f} (pred {rp:.4f} / tgt {rt:.4f})"
+                )
+            lines.append(
+                f"  shape s1: {val_diag[0]:.4f}  s3: {val_diag[1]:.4f}    "
+                f"trend: {val_diag[2]:.4f}    "
+                f"LR: {scheduler.get_last_lr()[0]:.6f}"
             )
         else:
-            shape_str = (
-                "| Val rough s1 pred: n/a tgt: n/a s3 pred: n/a tgt: n/a "
-                "s9 pred: n/a tgt: n/a | shape s1: n/a s3: n/a trend: n/a"
-            )
-        logger.info(
-            "Epoch %03d/%03d | Train loss: %.4f | Val loss: %.4f "
-            "| Val delta L1: %.4f | %s %s | LR: %.6f%s",
-            epoch,
-            args.epochs,
-            train_loss,
-            val_loss,
-            val_nll,
-            mae_str,
-            shape_str,
-            scheduler.get_last_lr()[0],
-            marker,
-        )
+            lines.append("  rough  n/a")
+            lines.append(f"  shape n/a    LR: {scheduler.get_last_lr()[0]:.6f}")
+        logger.info("\n".join(lines))
 
         if args.patience > 0 and patience_counter >= args.patience:
             logger.info(
