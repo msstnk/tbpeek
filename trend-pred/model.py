@@ -146,6 +146,7 @@ class TrendPredictor(nn.Module):
         conv_kernel_size: int = 5,
         num_chunks: int = 4,
         dropout: float = 0.1,
+        front_conv: bool = True,
     ) -> None:
         super().__init__()
         self.patch_size = patch_size
@@ -155,12 +156,17 @@ class TrendPredictor(nn.Module):
         self.conv_kernel_size = conv_kernel_size
         self.num_chunks = num_chunks
 
-        self.front_conv = nn.Conv1d(
-            in_channels=in_channels,
-            out_channels=in_channels,
-            kernel_size=conv_kernel_size,
-            groups=in_channels,
-            bias=True,
+        # front_conv=False: no conv module at all (identity front end)
+        self.front_conv = (
+            nn.Conv1d(
+                in_channels=in_channels,
+                out_channels=in_channels,
+                kernel_size=conv_kernel_size,
+                groups=in_channels,
+                bias=True,
+            )
+            if front_conv
+            else None
         )
 
         self.patch_embed = nn.Linear(patch_size * in_channels, d_model, bias=False)
@@ -262,11 +268,17 @@ class TrendPredictor(nn.Module):
 
         x_seq = x.reshape(bsz, seq_len * patch_size, channels).transpose(1, 2)
         k = self.conv_kernel_size
-        x_seq = F.pad(x_seq, (k - 1, 0))
-        if seg_id is None:
-            x_seq = self.front_conv(x_seq)
+        if self.front_conv is None:  # no conv: nothing to pad or tap-mask
+            pos = (
+                self.pos_embed[:, :seq_len, :]
+                if seg_id is None
+                else self.pos_embed[0][pos_in_seg]
+            )
+        elif seg_id is None:
+            x_seq = self.front_conv(F.pad(x_seq, (k - 1, 0)))
             pos = self.pos_embed[:, :seq_len, :]
         else:
+            x_seq = F.pad(x_seq, (k - 1, 0))
             sp = seg_id.repeat_interleave(patch_size, dim=1)  # [B, T]
             spw = F.pad(sp, (k - 1, 0), value=-2).unfold(1, k, 1)  # [B, T, k]
             same = (spw == sp.unsqueeze(-1)) & (sp >= 0).unsqueeze(-1)
@@ -419,8 +431,11 @@ class TrendHead(nn.Module):
     N_BASIS = 7
     TAIL_LEN = 64
 
-    def __init__(self, latent_dim: int = 128, hidden_dim: int = 128) -> None:
+    def __init__(
+        self, latent_dim: int = 128, hidden_dim: int = 128, fourier_k: int = 1
+    ) -> None:
         super().__init__()
+        self.fourier_k = fourier_k
         self.latent_dim = latent_dim
         self.hidden_dim = hidden_dim
 
@@ -455,10 +470,12 @@ class TrendHead(nn.Module):
         pts = torch.arange(self.NUM_POINTS)
         local = (pts % self.CHUNK_LEN).to(torch.float32)
         u = (local + 0.5) / self.CHUNK_LEN
-        pos_feat = torch.stack(
-            [u - 0.5, torch.sin(2.0 * math.pi * u), torch.cos(2.0 * math.pi * u)],
-            dim=-1,
-        )  # [64, 3]
+        # sin/cos(2 pi k u) for k = 1..fourier_k (k = 1: one harmonic)
+        feats = [u - 0.5]
+        for kk in range(1, fourier_k + 1):
+            feats += [torch.sin(2.0 * math.pi * kk * u), torch.cos(2.0 * math.pi * kk * u)]
+        pos_feat = torch.stack(feats, dim=-1)  # [64, 1 + 2 fourier_k]
+        n_pos = pos_feat.shape[-1]
         self.register_buffer("pos_feat", pos_feat, persistent=False)
         self.register_buffer(
             "chunk_of_point", pts // self.CHUNK_LEN, persistent=False
@@ -480,7 +497,7 @@ class TrendHead(nn.Module):
         self.res_in_shared = nn.Linear(
             latent_dim + self.TAIL_LEN, hidden_dim, bias=False
         )
-        self.res_in_pt = nn.Linear(6, hidden_dim, bias=False)
+        self.res_in_pt = nn.Linear(3 + n_pos, hidden_dim, bias=False)
         self.res_norm = RMSNorm(hidden_dim)
         self.res_swiglu = SwiGLU(hidden_dim, hidden_dim * 2, dropout=0.0)
         self.res_out = nn.Linear(hidden_dim, 1, bias=True)
@@ -533,7 +550,7 @@ class TrendHead(nn.Module):
                 levels[:, cop].unsqueeze(-1),
                 levels[:, self.idx_prev_chunk[cop]].unsqueeze(-1),
                 levels[:, self.idx_next_chunk[cop]].unsqueeze(-1),
-                self.pos_feat.unsqueeze(0).expand(bsz, self.NUM_POINTS, 3),
+                self.pos_feat.unsqueeze(0).expand(bsz, self.NUM_POINTS, -1),
             ],
             dim=-1,
         )  # [B, 64, 6]

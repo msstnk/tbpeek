@@ -1854,8 +1854,11 @@ def train(args: argparse.Namespace) -> None:
         conv_kernel_size=5,
         num_chunks=args.num_chunks,
         dropout=0.1,
+        front_conv=not args.no_front_conv,
     ).to(device)
-    head = TrendHead(latent_dim=128, hidden_dim=args.head_hidden).to(device)
+    head = TrendHead(
+        latent_dim=128, hidden_dim=args.head_hidden, fourier_k=args.head_fourier_k
+    ).to(device)
     # Compiled views for training/eval only. The raw modules stay the
     # source for the optimizer, checkpoints and ONNX export. The loss
     # calls encode_all (not forward) on the encoder, so that method is
@@ -2057,6 +2060,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--patch-size", type=int, default=32)
     parser.add_argument("--head-hidden", type=int, default=128)
+    parser.add_argument("--head-fourier-k", type=int, default=1,
+                        help="residual path uses sin/cos(2 pi k u), k=1..K")
+    parser.add_argument("--no-front-conv", action="store_true",
+                        help="bypass the encoder's causal depthwise front conv")
     parser.add_argument(
         "--min-points-per-chunk",
         type=int,
