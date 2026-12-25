@@ -1466,6 +1466,60 @@ def _unpack_dense_batch(batch, device, cfg):
     return build_dense_batch(batch, device, **cfg)
 
 
+@torch.no_grad()
+def _env_inclusion(raw, device, env_pred, targets, patch_size, max_patches,
+                   num_chunks, pos_chunk=50):
+    """Eval diagnostics for the envelope (no grad): over the valid
+    positions, (points inside their chunk's [env_lo, env_hi], real
+    future points, summed width in raw units, env_valid chunk count).
+    The framed future is rebuilt per position chunk as in
+    build_dense_batch (frame units; chunk by (h * k) // num_chunks)."""
+    span, span_len, _n_pos, means, scales = [t.to(device) for t in raw]
+    span = span.double()
+    env_lo, env_hi = env_pred
+    pos_valid, in_steps, horizon, env_valid = (
+        targets[0], targets[6], targets[7], targets[-1],
+    )
+    bsz, P = pos_valid.shape
+    ps = patch_size
+    h_max = int(round(DENSE_HORIZON_RATIO * P * ps))
+    k_max = max(1, h_max // (num_chunks * 2))
+    t_f = torch.arange(h_max, device=device)
+    t_k = torch.arange(k_max, device=device)
+    s_total = span.shape[1]
+    hit = n = 0
+    width = 0.0
+    n_w = 0
+    for a in range(0, P, pos_chunk):
+        sl_ = slice(a, min(a + pos_chunk, P))
+        Lc = in_steps[:, sl_].long()
+        hc = horizon[:, sl_].long()
+        mc, sc = means[:, sl_, None], scales[:, sl_, None]
+
+        def framed(idx):
+            v = span.unsqueeze(1).expand(-1, idx.shape[1], -1).gather(
+                2, idx.clamp(0, s_total - 1))
+            return _clip10((v - mc) / sc)
+
+        tail_k = torch.clamp(torch.minimum(Lc, hc // (num_chunks * 2)), min=1)
+        tail_ref = (framed(Lc[..., None] - 1 - t_k) * (t_k < tail_k[..., None])).sum(-1) / tail_k
+        fut_len = torch.clamp(torch.minimum(span_len[:, None] - Lc, hc), min=0)
+        fv = framed(Lc[..., None] + t_f)
+        kc = torch.arange(num_chunks + 1, device=device)
+        eb = torch.minimum((hc[..., None] * kc) // num_chunks, fut_len[..., None])
+        c = (t_f[None, None, :, None] >= eb[:, :, None, 1:]).sum(-1).clamp(max=num_chunks - 1)
+        lo = (env_lo[:, sl_].double() + tail_ref[..., None]).gather(2, c)
+        hi = (env_hi[:, sl_].double() + tail_ref[..., None]).gather(2, c)
+        real = (t_f < fut_len[..., None]) & pos_valid[:, sl_, None]
+        hit += int((real & (fv >= lo) & (fv <= hi)).sum())
+        n += int(real.sum())
+        ev = env_valid[:, sl_]
+        w = (env_hi[:, sl_] - env_lo[:, sl_]).double() * sc
+        width += float(w[ev].sum())
+        n_w += int(ev.sum())
+    return hit, n, width, n_w
+
+
 def combined_loss_dense(
     encoder,
     head,
@@ -1476,7 +1530,11 @@ def combined_loss_dense(
     trend_weight: float = 0.5,
     shape_s1_weight: float = 0.5,
     shape_s3_weight: float = 1.0,
-    point_weight: float = 1.0,
+    sigma16_weight: float = 1.0,
+    env_weight: float = 1.0,
+    env_tau_lo: float = 0.05,
+    env_tau_hi: float = 0.95,
+    want_env: bool = False,
 ):
     """Dense (all-position) combined loss.
 
@@ -1484,15 +1542,19 @@ def combined_loss_dense(
     applied at every patch position with that position's own
     [log in_len, log horizon] conditioning, and the TrendHead runs
     batched over positions with each position's tail vector. The
-    FULL combined loss (encoder Laplace NLL + head L_main, L_16,
+    FULL combined loss (encoder delta L1 + head L_main, L_16,
     L_trend, shape s1/s3 at their usual weights) is applied at
     every valid position and reduced as a masked mean over valid
     positions; invalid positions contribute exactly nothing (every
     term is either multiplied by the validity mask or row-selected
-    by it). The point NLL (head curve vs the 64 actual points, per-chunk
-    rho scale) joins at point_weight. Returns (total, encoder_nll,
-    mae16, mae64, diag, point) with point = (point_nll, covered, count)
-    or None.
+    by it). Two encoder terms join: L_sigma16 (Laplace NLL of
+    y16 around its parent chunk level cumsum(mu), scale sigma[16],
+    at sigma16_weight) and L_env (pinball loss of the per-chunk
+    min / max envelope, quantiles env_tau_lo / env_tau_hi, at
+    env_weight). Returns (total, delta_l1, mae16, mae64, diag, aux)
+    with aux = (loss_sigma16, loss_env, env_pred) (None entries when
+    nothing is valid; env_pred = (env_lo, env_hi) [B, P, chunks] only
+    with want_env).
     """
     x, mask, _last_idx = inputs
     (pos_valid, deltas, y16, y64, level_valid, tail, in_steps, horizon,
@@ -1508,12 +1570,9 @@ def combined_loss_dense(
         dim=-1,
     )  # [B, P, 2]
     latent = h + encoder.cond_proj(cond)
-    mu, sigma, rho = encoder.head(latent)  # [B, P, num_chunks]
+    mu, sigma, env_lo, env_hi = encoder.head(latent)  # mu [B, P, nc], sigma [B, P, 16]
 
-    safe_sigma = torch.clamp(sigma, min=0.05)
-    nll_pos = (
-        torch.log(2.0 * safe_sigma) + (deltas - mu).abs() / safe_sigma
-    ).mean(dim=-1)  # [B, P]
+    nll_pos = (deltas - mu).abs().mean(dim=-1)  # [B, P]
     n_valid = pos_valid.sum().clamp(min=1)
     loss0 = (nll_pos * pos_valid).sum() / n_valid
 
@@ -1531,9 +1590,6 @@ def combined_loss_dense(
     y64f = y64.reshape(bsz * n_pos, -1)[sel]
     valid16 = level_valid[..., 0].reshape(-1)[sel]
     valid64 = level_valid[..., 1].reshape(-1)[sel]
-    rho_pt = torch.clamp(
-        rho.reshape(bsz * n_pos, -1)[sel], min=0.05
-    ).repeat_interleave(16, dim=-1)  # [rows, 64], 16 points per chunk
 
     total = loss0
 
@@ -1546,17 +1602,37 @@ def combined_loss_dense(
     if loss16 is not None:
         total = total + level16_weight * loss16
 
-    point = None
-    if bool(valid64.any()):
-        err = (values - y64f).abs()[valid64]
-        rho_v = rho_pt[valid64]
-        loss_point = (err / rho_v + torch.log(2.0 * rho_v)).mean()
-        total = total + point_weight * loss_point
-        point = (
-            float(loss_point.detach()),
-            int((err <= 2.0 * rho_v).sum()),
-            err.numel(),
+    # sigma16: each sub-chunk's level around its parent chunk's level
+    loss_sigma16 = None
+    if bool(valid16.any()):
+        mu_sel = mu.reshape(bsz * n_pos, -1)[sel]
+        center16 = torch.cumsum(mu_sel, dim=-1).repeat_interleave(
+            y16f.shape[-1] // mu_sel.shape[-1], dim=-1
         )
+        s16 = torch.clamp(sigma.reshape(bsz * n_pos, -1)[sel], min=0.05)
+        nll16 = torch.log(2.0 * s16) + (y16f - center16).abs() / s16
+        loss_sigma16 = nll16[valid16].mean()
+        total = total + sigma16_weight * loss_sigma16
+
+    # envelope: pinball on the per-chunk min / max (tail_ref-relative)
+    nc = env_lo.shape[-1]
+    ev = env_valid.reshape(bsz * n_pos, nc)[sel]
+    loss_env = None
+    if bool(ev.any()):
+        elo = env_lo.reshape(bsz * n_pos, nc)[sel]
+        ehi = env_hi.reshape(bsz * n_pos, nc)[sel]
+        u_lo = env_lo_t.reshape(bsz * n_pos, nc)[sel] - elo
+        u_hi = env_hi_t.reshape(bsz * n_pos, nc)[sel] - ehi
+        pin = lambda u, tau: u * (tau - (u < 0).to(u.dtype))
+        loss_env = (
+            (pin(u_lo, env_tau_lo) + pin(u_hi, env_tau_hi)) / 2.0
+        )[ev].mean()
+        total = total + env_weight * loss_env
+    aux = (
+        float(loss_sigma16.detach()) if loss_sigma16 is not None else None,
+        float(loss_env.detach()) if loss_env is not None else None,
+        (env_lo.detach(), env_hi.detach()) if want_env else None,
+    )
 
     loss_trend = None
     if bool(valid64.any()):
@@ -1582,7 +1658,7 @@ def combined_loss_dense(
         float(loss16.detach()) if loss16 is not None else None,
         float(loss_main.detach()) if loss_main is not None else None,
         diag,
-        point,
+        aux,
     )
 
 
@@ -1598,16 +1674,20 @@ def evaluate(
     trend_weight: float = 0.5,
     shape_s1_weight: float = 0.5,
     shape_s3_weight: float = 1.0,
-    point_weight: float = 1.0,
+    sigma16_weight: float = 1.0,
+    env_weight: float = 1.0,
+    env_tau_lo: float = 0.05,
+    env_tau_hi: float = 0.95,
 ):
-    """Returns (combined val loss, encoder NLL, mae16, mae64, diag, point).
+    """Returns (combined val loss, delta L1, mae16, mae64, diag, env).
 
     The loader yields dense spans (a fixed set, see
     TFEventsDenseDataset's deterministic mode); every batch is
     scored with combined_loss_dense over all valid positions.
     mae16 / mae64 are the head MAEs at the 16 and 64 levels
-    (floats or None). point is (mean point NLL, point coverage of
-    |y - yhat| <= 2 rho) or None. diag is (loss_s1, loss_s3, loss_trend,
+    (floats or None). env is (mean L_sigma16, mean L_env, point
+    inclusion rate, mean envelope width in raw units) or None
+    (inclusion / width from _env_inclusion). diag is (loss_s1, loss_s3, loss_trend,
     rough) averaged over the batches that had valid 64-level
     samples, with rough the per-width (pred, tgt) pairs for
     widths 1, 3, 9, or None.
@@ -1623,13 +1703,13 @@ def evaluate(
     diag_sum = [0.0, 0.0, 0.0]
     rough_sum = [[0.0, 0.0] for _ in range(3)]
     diag_count = 0
-    pt_nll_sum = 0.0
-    pt_nll_count = 0
-    pt_hit = 0
-    pt_n = 0
+    s16_sum = env_sum = 0.0
+    s16_n = env_n = 0
+    pt_hit = pt_n = w_n = 0
+    w_sum = 0.0
     for batch in loader:
         inputs, targets = _unpack_dense_batch(batch, device, batch_cfg)
-        total, nll0, mae16, mae64, diag, point = combined_loss_dense(
+        total, nll0, mae16, mae64, diag, aux = combined_loss_dense(
             encoder,
             head,
             inputs,
@@ -1639,7 +1719,11 @@ def evaluate(
             trend_weight=trend_weight,
             shape_s1_weight=shape_s1_weight,
             shape_s3_weight=shape_s3_weight,
-            point_weight=point_weight,
+            sigma16_weight=sigma16_weight,
+            env_weight=env_weight,
+            env_tau_lo=env_tau_lo,
+            env_tau_hi=env_tau_hi,
+            want_env=True,
         )
         total_sum += total.item()
         nll_sum += nll0
@@ -1649,11 +1733,20 @@ def evaluate(
         if mae64 is not None:
             mae64_sum += mae64
             mae64_count += 1
-        if point is not None:
-            pt_nll_sum += point[0]
-            pt_nll_count += 1
-            pt_hit += point[1]
-            pt_n += point[2]
+        if aux[0] is not None:
+            s16_sum += aux[0]
+            s16_n += 1
+        if aux[1] is not None:
+            env_sum += aux[1]
+            env_n += 1
+        hit, n, wsum, nw = _env_inclusion(
+            batch, device, aux[2], targets, batch_cfg["patch_size"],
+            batch_cfg["max_patches"], batch_cfg["num_chunks"],
+        )
+        pt_hit += hit
+        pt_n += n
+        w_sum += wsum
+        w_n += nw
         if diag is not None:
             diag_sum[0] += diag[0]
             diag_sum[1] += diag[1]
@@ -1678,7 +1771,14 @@ def evaluate(
         (mae16_sum / mae16_count if mae16_count else None),
         (mae64_sum / mae64_count if mae64_count else None),
         diag_avg,
-        (pt_nll_sum / pt_nll_count, pt_hit / pt_n) if pt_n else None,
+        (
+            s16_sum / max(s16_n, 1),
+            env_sum / max(env_n, 1),
+            pt_hit / pt_n,
+            w_sum / max(w_n, 1),
+        )
+        if pt_n
+        else None,
     )
 
 
@@ -1839,7 +1939,10 @@ def train(args: argparse.Namespace) -> None:
                 trend_weight=args.trend_weight,
                 shape_s1_weight=args.shape_s1_weight,
                 shape_s3_weight=args.shape_s3_weight,
-                point_weight=args.w_point,
+                sigma16_weight=args.w_sigma16,
+                env_weight=args.w_env,
+                env_tau_lo=args.env_tau_lo,
+                env_tau_hi=args.env_tau_hi,
             )
 
             if not torch.isfinite(loss):
@@ -1865,7 +1968,7 @@ def train(args: argparse.Namespace) -> None:
 
         scheduler.step()
         train_loss = running_loss / len(train_loader)
-        val_loss, val_nll, val_mae16, val_mae64, val_diag, val_point = evaluate(
+        val_loss, val_nll, val_mae16, val_mae64, val_diag, val_env = evaluate(
             model,
             head_run,
             val_loader,
@@ -1876,7 +1979,10 @@ def train(args: argparse.Namespace) -> None:
             trend_weight=args.trend_weight,
             shape_s1_weight=args.shape_s1_weight,
             shape_s3_weight=args.shape_s3_weight,
-            point_weight=args.w_point,
+            sigma16_weight=args.w_sigma16,
+            env_weight=args.w_env,
+            env_tau_lo=args.env_tau_lo,
+            env_tau_hi=args.env_tau_hi,
         )
 
         marker = ""
@@ -1894,8 +2000,10 @@ def train(args: argparse.Namespace) -> None:
 
         mae_str = f"Val head MAE 16: {_fmt(val_mae16)} 64: {_fmt(val_mae64)}"
         mae_str += (
-            f" | Val point NLL: {_fmt(val_point[0] if val_point else None)} "
-            f"coverage(2rho): {_fmt(val_point[1] if val_point else None)}"
+            f" | Val sigma16 NLL: {_fmt(val_env[0] if val_env else None)} "
+            f"env pinball: {_fmt(val_env[1] if val_env else None)} "
+            f"| Val env inclusion: {_fmt(val_env[2] if val_env else None)} "
+            f"width: {_fmt(val_env[3] if val_env else None)}"
         )
         if val_diag is not None:
             rough_parts = []
@@ -1915,7 +2023,7 @@ def train(args: argparse.Namespace) -> None:
             )
         logger.info(
             "Epoch %03d/%03d | Train loss: %.4f | Val loss: %.4f "
-            "| Val encoder NLL: %.4f | %s %s | LR: %.6f%s",
+            "| Val delta L1: %.4f | %s %s | LR: %.6f%s",
             epoch,
             args.epochs,
             train_loss,
@@ -2009,11 +2117,30 @@ def parse_args() -> argparse.Namespace:
         "statistic after a 3-tap moving-average smoothing). 0 disables it",
     )
     parser.add_argument(
-        "--w-point",
+        "--w-sigma16",
         type=float,
         default=1.0,
-        help="Weight of the point NLL (Laplace NLL of the 64 actual "
-        "points around the head curve, per-chunk rho scale). 0 disables it",
+        help="Weight of the sigma16 Laplace NLL (16 sub-chunk levels "
+        "around their parent chunk level). 0 disables it",
+    )
+    parser.add_argument(
+        "--w-env",
+        type=float,
+        default=1.0,
+        help="Weight of the envelope pinball loss (per-chunk min / max "
+        "of the future points). 0 disables it",
+    )
+    parser.add_argument(
+        "--env-tau-lo",
+        type=float,
+        default=0.05,
+        help="Quantile of the envelope lower edge; lower = wider band",
+    )
+    parser.add_argument(
+        "--env-tau-hi",
+        type=float,
+        default=0.95,
+        help="Quantile of the envelope upper edge; higher = wider band",
     )
     parser.add_argument("--max-patches", type=int, default=256)
     parser.add_argument(
