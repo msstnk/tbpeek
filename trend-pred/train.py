@@ -24,15 +24,16 @@ import os
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 import argparse
+import hashlib
 import json
-import random
 import math
-
+import multiprocessing as mp
+import random
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
 import torch
-from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 from torch.utils.data import DataLoader, Dataset
 
 from model import (
@@ -40,12 +41,8 @@ from model import (
     TrendPredictor,
     export_head_onnx,
     export_onnx,
-    laplace_nll_loss,
 )
-
-# Series containing a value beyond this magnitude are skipped at load time:
-# their squares overflow float32 statistics such as np.std.
-MAX_ABS_VALUE = 1e15
+from tfevents_io import MAX_ABS_VALUE, _load_run_dir  # noqa: F401 (MAX_ABS_VALUE: render_check)
 
 # Length of the raw-tail conditioning vector fed to TrendHead: the
 # last HEAD_TAIL_LEN normalized prefix values, minus the tail
@@ -60,92 +57,6 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-
-
-from concurrent.futures import ProcessPoolExecutor, as_completed
-import multiprocessing as mp
-import os
-
-
-def _segments_from_events(
-    wall: np.ndarray, step: np.ndarray, value: np.ndarray, min_length: int
-) -> tuple[list[tuple[int, np.ndarray]], int]:
-    """Cuts one (run, tag) event stream into series.
-
-    Events are in wall_time order; a step that decreases relative to
-    the previous event (rewind) closes the current series. Within a
-    series events are sorted by step and deduplicated by step keeping
-    the latest wall_time. Returns ([(segment_index, float32 values)],
-    skipped_extreme). Segment indices count every segment of the
-    stream, dropped ones included, so identities are stable.
-    """
-    order = np.argsort(wall, kind="stable")
-    wall, step, value = wall[order], step[order], value[order]
-    cuts = np.nonzero(np.diff(step) < 0)[0] + 1
-    out: list[tuple[int, np.ndarray]] = []
-    skipped_extreme = 0
-    bounds = np.concatenate([[0], cuts, [len(step)]])
-    for seg in range(len(bounds) - 1):
-        a, b = bounds[seg], bounds[seg + 1]
-        if b - a < min_length:
-            continue
-        v = value[a:b]
-        if not np.all(np.isfinite(v)) or np.max(np.abs(v)) > MAX_ABS_VALUE:
-            skipped_extreme += 1
-            continue
-        o = np.lexsort((wall[a:b], step[a:b]))  # by step, then wall_time
-        s = step[a:b][o]
-        keep = np.append(s[1:] != s[:-1], True)  # last of each step = latest
-        values = v[o][keep].astype(np.float32)
-        if len(values) < min_length or np.std(values) < 1e-8:
-            continue
-        out.append((seg, values))
-    return out, skipped_extreme
-
-
-def _load_run_dir(
-    args: tuple[str, list[str], int, list[str] | None, dict[str, int]],
-) -> tuple[str, list[tuple[str, int, np.ndarray]], list[str], int]:
-    """Worker: parses all event files of one run directory and merges
-    them per tag into series (see _segments_from_events).
-
-    Returns (dir, [(tag, segment, values)], errors, skipped_extreme).
-    """
-    dir_str, files, min_length, tag_keywords, size_guidance = args
-    cols: dict[str, list[np.ndarray]] = {}
-    errors: list[str] = []
-    for f in files:
-        try:
-            ea = EventAccumulator(f, size_guidance=size_guidance)
-            ea.Reload()
-        except Exception as e:
-            errors.append(f"Failed to load {f}: {e}")
-            continue
-        for tag in ea.Tags().get("scalars", []):
-            if tag_keywords and not any(k in tag for k in tag_keywords):
-                continue
-            try:
-                events = ea.Scalars(tag)
-            except Exception as e:
-                logger.warning("Failed to read tag '%s' in %s: %s", tag, f, e)
-                continue
-            if events:
-                cols.setdefault(tag, []).append(
-                    np.array(
-                        [(e.wall_time, e.step, e.value) for e in events],
-                        dtype=np.float64,
-                    )
-                )
-    series: list[tuple[str, int, np.ndarray]] = []
-    skipped = 0
-    for tag in sorted(cols):
-        a = np.concatenate(cols[tag])
-        segs, n_skip = _segments_from_events(
-            a[:, 0], a[:, 1].astype(np.int64), a[:, 2], min_length
-        )
-        skipped += n_skip
-        series.extend((tag, seg, v) for seg, v in segs)
-    return dir_str, series, errors, skipped
 
 
 _CACHE_NAME = "tfevents_series"
@@ -163,16 +74,16 @@ def _tfevents_fingerprint(
     Round-trips through JSON so it compares equal to a stored fingerprint.
     """
     if event_files is None:
-        event_files = sorted(Path(logs_dir).rglob("events.out.tfevents.*"))
+        event_files = sorted(Path(logs_dir).resolve().rglob("events.out.tfevents.*"))
     sources = []
     for ef in event_files:
         st = os.stat(ef)
-        sources.append([str(ef), st.st_size, st.st_mtime_ns])
+        sources.append([str(Path(ef).resolve()), st.st_size, st.st_mtime_ns])
     return json.loads(
         json.dumps(
             {
                 "params": {
-                    "logs_dir": str(logs_dir),
+                    "logs_dir": str(Path(logs_dir).resolve()),
                     "min_length": min_length,
                     "tag_keywords": tag_keywords,
                     "max_scalars_per_tag": max_scalars_per_tag,
@@ -216,14 +127,24 @@ def _save_series_cache(
     cache_dir.mkdir(parents=True, exist_ok=True)
     data_p = cache_dir / f"{_CACHE_NAME}.f32"
     index_p = cache_dir / f"{_CACHE_NAME}.json"
-    index_p.unlink(missing_ok=True)
+    # tmp files + os.replace: readers that already mmap the old data keep
+    # their inode, and a crash never leaves a torn file or index
+    tmp_data = data_p.with_name(f"{data_p.name}.{os.getpid()}.tmp")
+    tmp_index = index_p.with_name(f"{index_p.name}.{os.getpid()}.tmp")
     rows, offset = [], 0
-    with data_p.open("wb") as f:
+    with tmp_data.open("wb") as f:
         for s, (d, tag, seg) in zip(series, ids, strict=True):
             f.write(np.ascontiguousarray(s, dtype=np.float32).tobytes())
             rows.append([d, tag, seg, offset, len(s)])
             offset += len(s)
-    index_p.write_text(json.dumps({"fingerprint": fingerprint, "series": rows}))
+        f.flush()
+        os.fsync(f.fileno())
+    with tmp_index.open("w") as f:
+        f.write(json.dumps({"fingerprint": fingerprint, "series": rows, "total": offset}))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_data, data_p)
+    os.replace(tmp_index, index_p)
     logger.info("Saved tfevents cache to: %s (%d series)", data_p, len(rows))
 
 
@@ -239,6 +160,8 @@ def _load_series_cache(
     if diff is not None:
         logger.info("Cache %s rejected: %s. Rescanning.", data_p, diff)
         return None
+    if data_p.stat().st_size != 4 * index["total"]:
+        raise ValueError("cache data/index size mismatch")
     mm = np.memmap(data_p, dtype=np.float32, mode="r")
     series = [mm[o : o + n] for _, _, _, o, n in index["series"]]
     ids = [(d, t, s) for d, t, s, _, _ in index["series"]]
@@ -270,7 +193,9 @@ def load_tfevents_series(
                 )
                 loaded = _load_series_cache(cdir, fingerprint)
                 if loaded is not None:
-                    logger.info("Loaded %d scalar series (cache, mmap).", len(loaded[0]))
+                    logger.info(
+                        "Loaded %d scalar series (cache, mmap).", len(loaded[0])
+                    )
                     return loaded
             except Exception as e:
                 logger.warning(
@@ -376,21 +301,34 @@ def load_tfevents_series(
 
 
 def split_series(
-    series: list[np.ndarray], val_ratio: float, seed: int
+    series: list[np.ndarray], ids: list[SeriesId], val_ratio: float, seed: int
 ) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """Randomly assigns whole series (the run x tag units) to train/val.
-
-    Seeded by `seed`; the same tag in a different run is an independent
-    unit and may land on either side.
+    """Randomly assigns whole runs (ids[i][0], the run directory) to
+    train/val, so correlated tags and rewind segments of one run never
+    straddle the split. Seeded by `seed`. With a single run it falls
+    back to splitting by series (and warns).
     """
     if len(series) < 2:
         raise ValueError("Need at least 2 valid series to split into train/val.")
-    idx = list(range(len(series)))
-    random.Random(seed).shuffle(idx)
-    val_count = min(max(1, int(round(len(idx) * val_ratio))), len(idx) - 1)
-    val = [series[i] for i in sorted(idx[:val_count])]
-    train = [series[i] for i in sorted(idx[val_count:])]
-    logger.info("Split by series: Train=%d, Val=%d", len(train), len(val))
+    runs = sorted({i[0] for i in ids})
+    if len(runs) < 2:
+        logger.warning("Only one run found; splitting by series (train/val leak).")
+        groups = [[i] for i in range(len(series))]
+    else:
+        by_run = {r: [] for r in runs}
+        for i, (r, _, _) in enumerate(ids):
+            by_run[r].append(i)
+        groups = list(by_run.values())
+    random.Random(seed).shuffle(groups)
+    val_count = min(max(1, int(round(len(groups) * val_ratio))), len(groups) - 1)
+    val_idx = sorted(i for g in groups[:val_count] for i in g)
+    train_idx = sorted(i for g in groups[val_count:] for i in g)
+    val = [series[i] for i in val_idx]
+    train = [series[i] for i in train_idx]
+    logger.info(
+        "Split by run (%d groups): Train=%d, Val=%d series",
+        len(groups), len(train), len(val),
+    )
     return train, val
 
 
@@ -413,6 +351,28 @@ def instance_norm_scale(values: np.ndarray) -> float:
     if scale == 0.0:
         scale = 1.0
     return scale
+
+
+ORIGIN_SCALE_WINDOW = 512
+
+
+def origin_scale(values: np.ndarray) -> tuple[float, float]:
+    """(scale_local, scale_global) of the origin frame of a prefix.
+
+    scale_global is instance_norm_scale(prefix). scale_local is the
+    p90 - p10 of the last min(L, 512) points, falling back to that
+    window's std, then to scale_global. The frame's mean stays the
+    full-prefix mean; per-patch causal frames are unchanged.
+    """
+    glob = instance_norm_scale(values)
+    w = values[-ORIGIN_SCALE_WINDOW:]
+    p90, p10 = np.percentile(w, [90.0, 10.0])
+    loc = float(p90 - p10)
+    if loc == 0.0:
+        loc = float(np.std(w))
+    if loc == 0.0:
+        loc = glob
+    return loc, glob
 
 
 # ---------------------------------------------------------------------------
@@ -516,168 +476,6 @@ if _NUMBA_AVAILABLE:
                 elif x < -10.0:
                     x = -10.0
                 out[t] = x
-
-    @_njit(cache=True)
-    def _round_half_even(x):
-        """np.round / Python round semantics (half to even) for
-        x >= 0, as an integer-valued float."""
-        fl = math.floor(x)
-        frac = x - fl
-        if frac > 0.5:
-            return fl + 1.0
-        if frac < 0.5:
-            return fl
-        half = fl * 0.5
-        if half == math.floor(half):
-            return fl
-        return fl + 1.0
-
-    @_njit(cache=True)
-    def _seg_means_into(fc, fut_len, h, chunks, bnd, out):
-        """Segment means of the future from its cumsum fc, with
-        boundaries floor(h * k / chunks) clipped to fut_len --
-        the numpy seg_means in _dense_position_targets."""
-        for k in range(chunks + 1):
-            b = (h * k) // chunks
-            if b > fut_len:
-                b = fut_len
-            bnd[k] = b
-        for k in range(chunks):
-            cnt = bnd[k + 1] - bnd[k]
-            if cnt < 1:
-                cnt = 1
-            out[k] = (fc[bnd[k + 1]] - fc[bnd[k]]) / cnt
-
-    @_njit(cache=True)
-    def _dense_targets_kernel(
-        span,
-        means,
-        scales,
-        w,
-        ratio,
-        patch_size,
-        num_chunks,
-        min_points_per_chunk,
-        min_in_len,
-        tail_len,
-        valid,
-        horizon,
-        in_len,
-        deltas,
-        lev16,
-        lev64,
-        level_valid,
-        tail,
-        env_lo,
-        env_hi,
-        env_valid,
-    ):
-        span_len = span.shape[0]
-        n_positions = valid.shape[0]
-        fc = np.empty(span_len + 1, dtype=np.float64)
-        fv = np.empty(span_len, dtype=np.float64)
-        bnd = np.empty(65, dtype=np.int64)
-        seg = np.empty(64, dtype=np.float64)
-        any_valid = False
-        for i in range(n_positions):
-            L = patch_size * (i + 1)
-            in_len[i] = L
-            h = int(_round_half_even(ratio * L))
-            horizon[i] = h
-            ok = (L >= min_in_len) and (L + h <= span_len) and (h >= num_chunks)
-            valid[i] = ok
-            if ok:
-                any_valid = True
-        if not any_valid:
-            last_fit = -1
-            for i in range(n_positions):
-                L = in_len[i]
-                if L >= min_in_len and L + num_chunks <= span_len:
-                    last_fit = i
-            if last_fit >= 0:
-                i = last_fit
-                hv = int(_round_half_even(ratio * in_len[i]))
-                if hv < num_chunks:
-                    hv = num_chunks
-                maxh = span_len - in_len[i]
-                if hv > maxh:
-                    hv = maxh
-                horizon[i] = hv
-                valid[i] = True
-        for i in range(n_positions):
-            L = in_len[i]
-            h = horizon[i]
-            mean_i = means[i]
-            scale_i = scales[i]
-            tail_k = h // (num_chunks * 2)
-            if tail_k < 1:
-                tail_k = 1
-            if tail_k > L:
-                tail_k = L
-            acc = 0.0
-            for t in range(L - tail_k, L):
-                x = (span[t] - mean_i) / scale_i
-                if x > 10.0:
-                    x = 10.0
-                elif x < -10.0:
-                    x = -10.0
-                acc += x
-            tail_ref = acc / tail_k
-            fut_len = span_len - L
-            if fut_len > h:
-                fut_len = h
-            if fut_len < 0:
-                fut_len = 0
-            fc[0] = 0.0
-            for t in range(fut_len):
-                x = (span[L + t] - mean_i) / scale_i
-                if x > 10.0:
-                    x = 10.0
-                elif x < -10.0:
-                    x = -10.0
-                fv[t] = x
-                fc[t + 1] = fc[t] + x
-            _seg_means_into(fc, fut_len, h, num_chunks, bnd, seg)
-            # Envelope: exact min / max of the framed future points per
-            # chunk, tail_ref-relative, NOT clipped (spans +/-20).
-            for k in range(num_chunks):
-                if bnd[k + 1] > bnd[k]:
-                    lo = fv[bnd[k]]
-                    hi = lo
-                    for t in range(bnd[k] + 1, bnd[k + 1]):
-                        if fv[t] < lo:
-                            lo = fv[t]
-                        if fv[t] > hi:
-                            hi = fv[t]
-                    env_lo[i, k] = lo - tail_ref
-                    env_hi[i, k] = hi - tail_ref
-                    env_valid[i, k] = valid[i]
-            prev = tail_ref
-            for k in range(num_chunks):
-                deltas[i, k] = seg[k] - prev
-                prev = seg[k]
-            _seg_means_into(fc, fut_len, h, 16, bnd, seg)
-            for k in range(16):
-                lev16[i, k] = seg[k] - tail_ref
-            level_valid[i, 0] = h >= 16 * min_points_per_chunk
-            _seg_means_into(fc, fut_len, h, 64, bnd, seg)
-            for k in range(64):
-                lev64[i, k] = seg[k] - tail_ref
-            level_valid[i, 1] = h >= 64 * min_points_per_chunk
-            # Origin-frame tail: the last tail_len prefix points in
-            # frame i (a patch is shorter than tail_len, so w would
-            # mix frames); positions before the span start repeat
-            # the first point, as render_check pads.
-            for t in range(tail_len):
-                idx = L - tail_len + t
-                if idx < 0:
-                    idx = 0
-                x = (span[idx] - mean_i) / scale_i
-                if x > 10.0:
-                    x = 10.0
-                elif x < -10.0:
-                    x = -10.0
-                tail[i, t] = x - tail_ref
 
 
 def _causal_patch_frames_numpy(
@@ -803,248 +601,14 @@ def causal_patch_normalize(values: np.ndarray, patch_size: int) -> np.ndarray:
 # positions: the deployed forecaster is always asked for a horizon
 # of 25% of the input points, and only positions whose prefix is at
 # least one patch (32 points) long are valid.
+NUM_CHUNKS = 4  # TrendHead / 16- and 64-level targets assume 4 chunks
 DENSE_HORIZON_RATIO = 0.25
+# train horizon ratio r = h / L: this value with prob. 0.5, else log-uniform
+# in [R_LO, R_HI]; h <= R_HI * T bounds the future buffers of a batch
+R_LO, R_HI = 0.05, 0.50
+L_WEIGHT_CAP = 4.0  # train position sampling: bin weight <= cap * median bin weight
+SIGMA_PTS = 64  # max raw points per sub-chunk in the sigma NLL
 DENSE_MIN_IN_LEN = 32
-
-
-def _dense_position_targets_numpy(
-    span: np.ndarray,
-    means: np.ndarray,
-    scales: np.ndarray,
-    w: np.ndarray,
-    n_positions: int,
-    ratio: float,
-    patch_size: int,
-    num_chunks: int,
-    min_points_per_chunk: int,
-) -> dict[str, np.ndarray]:
-    """Per-position targets for dense (all-position) training.
-
-    span is the RAW span (float64, after the sign flip): the
-    encoder prefix (n_positions * patch_size points) followed by
-    the future region. means / scales are the per-patch causal
-    frames over the span prefix (causal_patch_frames): frame i is
-    the (mean, scale) of span[:patch_size * (i + 1)]. Position i
-    ends at point patch_size * (i + 1); its horizon is
-    round(ratio * in_len_i), and ALL of its targets are expressed
-    in frame i (the origin frame of that prefix): the future
-    is normalized by frame i, the
-    tail reference is the mean of the last tail_k prefix points
-    in frame i, and the head tail vector is the last patch of the
-    per-patch-framed prefix w (patch i is normalized by frame i,
-    so the slice is in the origin frame by construction) minus
-    the tail reference. The constructions are: per-chunk mean
-    deltas relative to the tail reference, 16/64 chunk mean level
-    targets, per-level validity. Chunk and level boundaries use
-    floor(k * horizon / chunks), which equals the
-    np.linspace(0, horizon, chunks + 1) truncation exactly for
-    these magnitudes (the step is a dyadic rational). Segment
-    means come from a float64 cumsum of the position's framed
-    future, with ends clipped into the available range (positions
-    whose horizon overruns the span are invalid and masked out
-    of every loss; their placeholder targets are still computed).
-
-    Position validity: deployment shape -- in_len >=
-    DENSE_MIN_IN_LEN, the span must contain in_len + horizon
-    points, and horizon >= num_chunks (the floor for out_len).
-    If no position qualifies, the horizon of
-    the deepest position that fits a num_chunks horizon is clipped
-    so at least one position is valid (guaranteed by the dataset's
-    minimum series length).
-    """
-    span_len = len(span)
-    in_len = patch_size * (np.arange(n_positions, dtype=np.int64) + 1)
-    horizon = np.round(ratio * in_len).astype(np.int64)
-    valid = (
-        (in_len >= DENSE_MIN_IN_LEN)
-        & (in_len + horizon <= span_len)
-        & (horizon >= num_chunks)
-    )
-    if not bool(valid.any()):
-        fits = np.nonzero(
-            (in_len >= DENSE_MIN_IN_LEN) & (in_len + num_chunks <= span_len)
-        )[0]
-        i = int(fits[-1])
-        horizon[i] = int(
-            np.clip(round(ratio * in_len[i]), num_chunks, span_len - in_len[i])
-        )
-        valid[i] = True
-
-    deltas = np.zeros((n_positions, num_chunks), dtype=np.float64)
-    levels: dict[int, np.ndarray] = {
-        chunks: np.zeros((n_positions, chunks), dtype=np.float64)
-        for chunks in (16, 64)
-    }
-    level_valid = np.zeros((n_positions, 2), dtype=np.bool_)
-    tail = np.zeros((n_positions, HEAD_TAIL_LEN), dtype=np.float64)
-    env_lo = np.zeros((n_positions, num_chunks), dtype=np.float64)
-    env_hi = np.zeros((n_positions, num_chunks), dtype=np.float64)
-    env_valid = np.zeros((n_positions, num_chunks), dtype=np.bool_)
-
-    for i in range(n_positions):
-        L = int(in_len[i])
-        h = int(horizon[i])
-        mean_i = float(means[i])
-        scale_i = float(scales[i])
-
-        tail_k = max(1, min(L, h // (num_chunks * 2)))
-        tail_ref = float(
-            np.mean(np.clip((span[L - tail_k : L] - mean_i) / scale_i, -10.0, 10.0))
-        )
-
-        fut = np.clip((span[L : L + h] - mean_i) / scale_i, -10.0, 10.0)
-        fc = np.concatenate([[0.0], np.cumsum(fut)])
-
-        def seg_means(chunks: int) -> np.ndarray:
-            ks = np.arange(chunks + 1, dtype=np.int64)
-            b = np.clip((h * ks) // chunks, 0, len(fut))
-            cnt = np.maximum(b[1:] - b[:-1], 1)
-            return (fc[b[1:]] - fc[b[:-1]]) / cnt
-
-        chunk_means = seg_means(num_chunks)
-        eb = np.clip((h * np.arange(num_chunks + 1)) // num_chunks, 0, len(fut))
-        for k in range(num_chunks):
-            if eb[k + 1] > eb[k]:
-                env_lo[i, k] = fut[eb[k] : eb[k + 1]].min() - tail_ref
-                env_hi[i, k] = fut[eb[k] : eb[k + 1]].max() - tail_ref
-                env_valid[i, k] = valid[i]
-        prev = tail_ref
-        for k in range(num_chunks):
-            deltas[i, k] = chunk_means[k] - prev
-            prev = chunk_means[k]
-
-        for li, chunks in enumerate((16, 64)):
-            levels[chunks][i] = seg_means(chunks) - tail_ref
-            level_valid[i, li] = h >= chunks * min_points_per_chunk
-
-        # Head tail vector: the last HEAD_TAIL_LEN prefix points in
-        # frame i, minus the tail reference; positions before the
-        # span start repeat the first point (render_check's padding).
-        tidx = np.maximum(np.arange(L - HEAD_TAIL_LEN, L), 0)
-        tail[i] = (
-            np.clip((span[tidx] - mean_i) / scale_i, -10.0, 10.0) - tail_ref
-        )
-
-    return {
-        "valid": valid,
-        "deltas": np.clip(deltas, -10.0, 10.0).astype(np.float32),
-        "y16": np.clip(levels[16], -10.0, 10.0).astype(np.float32),
-        "y64": np.clip(levels[64], -10.0, 10.0).astype(np.float32),
-        "level_valid": level_valid,
-        "tail": np.clip(tail, -10.0, 10.0).astype(np.float32),
-        # env targets are tail_ref-relative and unclipped (+/-20)
-        "env_lo": env_lo.astype(np.float32),
-        "env_hi": env_hi.astype(np.float32),
-        "env_valid": env_valid,
-        "in_steps": in_len.astype(np.float32),
-        "horizon": horizon.astype(np.float32),
-    }
-
-
-def _dense_position_targets_numba(
-    span: np.ndarray,
-    means: np.ndarray,
-    scales: np.ndarray,
-    w: np.ndarray,
-    n_positions: int,
-    ratio: float,
-    patch_size: int,
-    num_chunks: int,
-    min_points_per_chunk: int,
-) -> dict[str, np.ndarray]:
-    valid = np.zeros(n_positions, dtype=np.bool_)
-    horizon = np.zeros(n_positions, dtype=np.int64)
-    in_len = np.zeros(n_positions, dtype=np.int64)
-    deltas = np.zeros((n_positions, num_chunks), dtype=np.float64)
-    lev16 = np.zeros((n_positions, 16), dtype=np.float64)
-    lev64 = np.zeros((n_positions, 64), dtype=np.float64)
-    level_valid = np.zeros((n_positions, 2), dtype=np.bool_)
-    tail = np.zeros((n_positions, HEAD_TAIL_LEN), dtype=np.float64)
-    env_lo = np.zeros((n_positions, num_chunks), dtype=np.float64)
-    env_hi = np.zeros((n_positions, num_chunks), dtype=np.float64)
-    env_valid = np.zeros((n_positions, num_chunks), dtype=np.bool_)
-    _dense_targets_kernel(
-        np.asarray(span, dtype=np.float64),
-        np.asarray(means, dtype=np.float64),
-        np.asarray(scales, dtype=np.float64),
-        np.asarray(w, dtype=np.float64),
-        float(ratio),
-        int(patch_size),
-        int(num_chunks),
-        int(min_points_per_chunk),
-        DENSE_MIN_IN_LEN,
-        HEAD_TAIL_LEN,
-        valid,
-        horizon,
-        in_len,
-        deltas,
-        lev16,
-        lev64,
-        level_valid,
-        tail,
-        env_lo,
-        env_hi,
-        env_valid,
-    )
-    return {
-        "valid": valid,
-        "deltas": np.clip(deltas, -10.0, 10.0).astype(np.float32),
-        "y16": np.clip(lev16, -10.0, 10.0).astype(np.float32),
-        "y64": np.clip(lev64, -10.0, 10.0).astype(np.float32),
-        "level_valid": level_valid,
-        "tail": np.clip(tail, -10.0, 10.0).astype(np.float32),
-        # env targets are tail_ref-relative and unclipped (+/-20)
-        "env_lo": env_lo.astype(np.float32),
-        "env_hi": env_hi.astype(np.float32),
-        "env_valid": env_valid,
-        "in_steps": in_len.astype(np.float32),
-        "horizon": horizon.astype(np.float32),
-    }
-
-
-def _dense_position_targets(
-    span: np.ndarray,
-    means: np.ndarray,
-    scales: np.ndarray,
-    w: np.ndarray,
-    n_positions: int,
-    ratio: float,
-    patch_size: int,
-    num_chunks: int,
-    min_points_per_chunk: int,
-) -> dict[str, np.ndarray]:
-    """Per-position targets for dense (all-position) training.
-
-    Dispatches to the numba kernel when available (see
-    USE_NUMBA); _dense_position_targets_numpy is the reference
-    implementation (its docstring specifies the construction).
-    """
-    if USE_NUMBA:
-        return _dense_position_targets_numba(
-            span,
-            means,
-            scales,
-            w,
-            n_positions,
-            ratio,
-            patch_size,
-            num_chunks,
-            min_points_per_chunk,
-        )
-    return _dense_position_targets_numpy(
-        span,
-        means,
-        scales,
-        w,
-        n_positions,
-        ratio,
-        patch_size,
-        num_chunks,
-        min_points_per_chunk,
-    )
-
-
-PACKED_ROW_PATCHES = 256  # patches per packed row (== --max-patches)
 
 
 class PackedDataset(Dataset):
@@ -1063,12 +627,14 @@ class PackedDataset(Dataset):
 
     A segment is one draw: span = min(len, row length) points at a
     start chosen by the anchored mixture (len > span only: head
-    anchor / tail anchor / uniform), sign flip (training only).
+    anchor / tail anchor / uniform), sign flip, then ramp
+    augmentation (training only; see _assemble).
     Its encoder patches are the span // patch_size full patches;
     the points after them (the last partial patch) are only the
     future of the targets. Positions p of a segment satisfy the
-    deployment rule (prefix 32(p+1) >= 32, horizon round(0.25 L),
-    L + h <= span, h >= num_chunks); a segment with none gets the
+    deployment rule (prefix 32(p+1) >= 32, horizon r * L with r drawn
+    per position in training / 0.25 in validation, L + h <= span,
+    h >= num_chunks); a segment with none gets the
     clipped-horizon fallback at its deepest position that fits.
 
     Batch fields (numpy, converted by the DataLoader): pts [R, T]
@@ -1093,6 +659,8 @@ class PackedDataset(Dataset):
         train: bool = True,
         anchor_head_prob: float = 0.2,
         anchor_tail_prob: float = 0.2,
+        ramp_prob: float = 0.0,
+        ramp_max: float = 2.0,
     ) -> None:
         self.rows = rows
         self.K = positions
@@ -1104,8 +672,10 @@ class PackedDataset(Dataset):
         self.train = train
         self.anchor_head_prob = anchor_head_prob
         self.anchor_tail_prob = anchor_tail_prob
+        self.ramp_prob = ramp_prob if train else 0.0  # validation: never
+        self.ramp_max = ramp_max
         # shortest series with one (fallback) position: 1 patch + num_chunks
-        min_len = DENSE_MIN_IN_LEN + num_chunks
+        min_len = max(DENSE_MIN_IN_LEN, patch_size) + num_chunks
         self.series = [s for s in series_list if len(s) >= min_len]
         if not self.series:
             raise ValueError(f"No series meets the minimum length of {min_len}.")
@@ -1177,7 +747,10 @@ class PackedDataset(Dataset):
     def _plan_epoch(self, epoch: int) -> list[list[tuple[int, int, int]]]:
         """Per step a list of (series_idx, row, first patch slot)."""
         if self._plan_cache is None or self._plan_cache[0] != epoch:
-            self._plan_cache = (epoch, self._pack(epoch, self.steps if self.train else None))
+            self._plan_cache = (
+                epoch,
+                self._pack(epoch, self.steps if self.train else None),
+            )
         return self._plan_cache[1]
 
     def _draw(self, s: int, rng) -> tuple[int, bool]:
@@ -1201,28 +774,50 @@ class PackedDataset(Dataset):
         epoch, step = index
         segs = self._plan_epoch(epoch)[step]
         rng = np.random.default_rng((self.seed, epoch, step, int(self.train)))
-        items = [(s, r, c0, *self._draw(s, rng)) for s, r, c0 in segs]
+        # ramp draws use their own stream so that ramp_prob = 0 leaves
+        # every other draw (start, flip, position order) untouched
+        rrng = np.random.default_rng((self.seed, epoch, step, 2))
+        items = []
+        for s, r, c0 in segs:
+            ramp = 0.0  # multiplier u in [-1, 1] of ramp_max * scale; 0 = none
+            if self.ramp_prob > 0 and rrng.random() < self.ramp_prob:
+                ramp = float(rrng.uniform(-1.0, 1.0))
+            items.append((s, r, c0, *self._draw(s, rng), ramp))
         return self._assemble(items, rng)
 
-    def _positions(self, span_len: int) -> tuple[np.ndarray, np.ndarray]:
-        """Segment-local supervised positions p and their horizons h."""
+    def _positions(self, span_len: int, rng) -> tuple[np.ndarray, np.ndarray]:
+        """Segment-local supervised positions p and their horizons h.
+        Training draws r = h / L per position (0.25 w.p. 0.5, else
+        log-uniform in [R_LO, R_HI]) and clips h to the span; validation
+        is r = 0.25 with no clipping (deterministic, full coverage)."""
         ps, nc = self.patch_size, self.num_chunks
         n_pos = span_len // ps
         p = np.arange(n_pos)
         L = ps * (p + 1)
-        h = np.round(DENSE_HORIZON_RATIO * L).astype(np.int64)
-        ok = (L + h <= span_len) & (h >= nc)
+        if self.train:
+            r = np.where(
+                rng.random(n_pos) < 0.5,
+                DENSE_HORIZON_RATIO,
+                np.exp(rng.uniform(np.log(R_LO), np.log(R_HI), n_pos)),
+            )
+            h = np.minimum(np.round(r * L).astype(np.int64), span_len - L)
+            ok = h >= nc  # a clip below the lower bound drops the position
+        else:
+            h = np.round(DENSE_HORIZON_RATIO * L).astype(np.int64)
+            ok = (L + h <= span_len) & (h >= nc)
         if ok.any():
             return p[ok], h[ok]
         fits = np.nonzero(L + nc <= span_len)[0]
         if fits.size == 0:
             return p[:0], h[:0]
         q = int(fits[-1])
-        hv = min(max(int(np.round(DENSE_HORIZON_RATIO * L[q])), nc), span_len - int(L[q]))
+        hv = min(
+            max(int(np.round(DENSE_HORIZON_RATIO * L[q])), nc), span_len - int(L[q])
+        )
         return np.array([q]), np.array([hv], dtype=np.int64)
 
     def _assemble(self, items, rng) -> dict:
-        """items: (series_idx, row, first slot, start, flip) per segment."""
+        """items: (series_idx, row, first slot, start, flip, ramp) per segment."""
         R, P, T, ps, K = self.rows, self.P, self.T, self.patch_size, self.K
         pts = np.zeros((R, T), dtype=np.float32)
         means = np.zeros((R, P), dtype=np.float64)
@@ -1230,10 +825,15 @@ class PackedDataset(Dataset):
         seg_id = np.full((R, P), -1, dtype=np.int32)
         pos_in_seg = np.zeros((R, P), dtype=np.int64)
         per_seg = []
-        for j, (s, r, c0, start, flip) in enumerate(items):
+        for j, (s, r, c0, start, flip, ramp) in enumerate(items):
             span_len = int(self.spans[s])
             span = self.series[s][start : start + span_len]
             span = -span if flip else span
+            if ramp:  # order: sign flip first, then ramp (independent draws)
+                span = span.astype(np.float64)
+                delta = ramp * self.ramp_max * instance_norm_scale(span)
+                span = span + delta * (np.arange(span_len) / span_len)
+                span = span.astype(np.float32)  # match stored pts so means/scales agree
             pts[r, c0 * ps : c0 * ps + span_len] = span
             n_pos = span_len // ps
             m, sc = causal_patch_frames(span[: n_pos * ps].astype(np.float64), ps)
@@ -1241,12 +841,13 @@ class PackedDataset(Dataset):
             scales[r, c0 : c0 + n_pos] = sc
             seg_id[r, c0 : c0 + n_pos] = j
             pos_in_seg[r, c0 : c0 + n_pos] = np.arange(n_pos)
-            p, h = self._positions(span_len)
+            p, h = self._positions(span_len, rng)
             per_seg.append((r, c0, span_len, p, h))
-        # shuffled segment order until K positions are listed
-        cols = [[] for _ in range(6)]
-        count = 0
-        for j in rng.permutation(len(per_seg)).tolist():
+        # list every segment's positions; if more than K, keep a uniform
+        # random K (rng is per-step deterministic, so val stays fixed) rather
+        # than dropping the tail segments / longest contexts
+        cols = [[] for _ in range(5)]
+        for j in range(len(per_seg)):
             r, c0, span_len, p, h = per_seg[j]
             if not len(p):
                 continue
@@ -1255,12 +856,22 @@ class PackedDataset(Dataset):
             cols[2].append(np.full(len(p), span_len))
             cols[3].append(ps * (p + 1))
             cols[4].append(h)
-            count += len(p)
-            if count >= K:
-                break
         g, seg_start, seg_len, L, h = (
-            np.concatenate(c).astype(np.int64)[:K] for c in cols[:5]
+            np.concatenate(c).astype(np.int64) for c in cols
         )
+        if len(g) > K:
+            prob = None
+            if self.train:  # weight inversely to the log2(L) bin's candidate count
+                _, bi, cnt = np.unique(
+                    np.floor(np.log2(L)).astype(np.int64),
+                    return_inverse=True,
+                    return_counts=True,
+                )
+                wb = 1.0 / cnt
+                wb = np.minimum(wb, L_WEIGHT_CAP * np.median(wb))
+                prob = wb[bi] / wb[bi].sum()
+            keep = np.sort(rng.choice(len(g), K, replace=False, p=prob))
+            g, seg_start, seg_len, L, h = (a[keep] for a in (g, seg_start, seg_len, L, h))
         n_real = len(g)
         weight = np.zeros(K, dtype=np.float32)
         weight[:n_real] = 1.0
@@ -1268,9 +879,17 @@ class PackedDataset(Dataset):
             pad = lambda a: np.concatenate([a, np.repeat(a[:1], K - n_real)])
             g, seg_start, seg_len, L, h = map(pad, (g, seg_start, seg_len, L, h))
         return dict(
-            pts=pts, means=means, scales=scales, seg_id=seg_id,
-            pos_in_seg=pos_in_seg, g=g, seg_start=seg_start, seg_len=seg_len,
-            L=L, h=h, weight=weight,
+            pts=pts,
+            means=means,
+            scales=scales,
+            seg_id=seg_id,
+            pos_in_seg=pos_in_seg,
+            g=g,
+            seg_start=seg_start,
+            seg_len=seg_len,
+            L=L,
+            h=h,
+            weight=weight,
         )
 
 
@@ -1297,8 +916,57 @@ def _packed_gather(batch, device):
     return {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
 
-def build_packed_batch(batch, device, patch_size, max_patches, num_chunks,
-                       min_points_per_chunk, pos_chunk=2048):
+def _local_scale(pts_flat, bc, Lc, glob):
+    """Torch twin of origin_scale()[0] for a chunk of positions: prefix
+    = Lc points from flat offset bc, glob = their scale_global [Kc]."""
+    t = torch.arange(ORIGIN_SCALE_WINDOW, device=pts_flat.device)
+    n = torch.clamp(Lc, max=ORIGIN_SCALE_WINDOW)
+    valid = t[None, :] < n[:, None]
+    v = pts_flat[bc[:, None] + (Lc[:, None] - 1 - t).clamp(min=0)]
+    vs = torch.where(valid, v, torch.full_like(v, float("inf"))).sort(-1).values
+
+    def pct(q):  # linear interpolation, as np.percentile
+        pos = q * (n - 1).double()
+        lo = pos.floor().long()
+        hi = pos.ceil().long()
+        f = pos - lo
+        return vs.gather(1, lo[:, None])[:, 0] * (1 - f) + vs.gather(1, hi[:, None])[:, 0] * f
+
+    rng_ = pct(0.9) - pct(0.1)
+    zero = torch.zeros_like(v)
+    mean = torch.where(valid, v, zero).sum(-1) / n
+    std = (torch.where(valid, (v - mean[:, None]) ** 2, zero).sum(-1) / n).sqrt()
+    return torch.where(rng_ > 0, rng_, torch.where(std > 0, std, glob))
+
+
+def _pos_frame(pts_flat, bc, Lc, hc, Sc, mc, sc, nc, t_k, kc):
+    """Shared by build_packed_batch and _env_inclusion for one chunk of
+    positions: returns (framed, tail_ref, fut_len, eb). framed(idx) reads
+    segment-local point indices (clamped to the segment, so short prefixes
+    repeat the first value) in the position's frame; tail_ref is the
+    frame origin of the targets; eb are the chunk boundaries."""
+
+    def framed(idx):  # idx [Pc, n] segment-local point indices
+        v = pts_flat[bc[:, None] + idx.clamp(min=0).minimum(Sc[:, None] - 1)]
+        return _clip10((v - mc) / sc)
+
+    tail_k = torch.clamp(torch.minimum(Lc, hc // (nc * 2)), min=1)
+    tv = framed(Lc[:, None] - 1 - t_k) * (t_k < tail_k[:, None])
+    tail_ref = tv.sum(-1) / tail_k
+    fut_len = torch.clamp(torch.minimum(Sc - Lc, hc), min=0)
+    eb = torch.minimum((hc[:, None] * kc) // nc, fut_len[:, None])
+    return framed, tail_ref, fut_len, eb
+
+
+def build_packed_batch(
+    batch,
+    device,
+    patch_size,
+    max_patches,
+    num_chunks,
+    min_points_per_chunk,
+    pos_chunk=2048,
+):
     """Encoder inputs and per-position targets of a packed batch, on
     `device`, float64 -- the per-position form of the dense target
     construction (frame i of a segment = the origin frame of the
@@ -1306,7 +974,7 @@ def build_packed_batch(batch, device, patch_size, max_patches, num_chunks,
     that frame). Returns (inputs, targets): inputs = (x, mask,
     seg_id, pos_in_seg); targets = (g, deltas, y16, y64,
     level_valid, tail, in_steps, horizon, env_lo, env_hi,
-    env_valid, weight) over the K listed positions.
+    env_valid, weight, yraw, wraw, log_scale_ratio) over the K listed positions.
     """
     b = _packed_gather(batch, device)
     pts = b["pts"].double()
@@ -1322,10 +990,14 @@ def build_packed_batch(batch, device, patch_size, max_patches, num_chunks,
     w = _clip10((pts - means[:, j_idx]) / scales[:, j_idx])
     pt_in = in_seg[:, j_idx]
     w = torch.where(pt_in, w, torch.zeros((), dtype=w.dtype, device=device))
-    prev = torch.cat([w[:, :1], w[:, :-1]], dim=1)
+    # diff = raw point difference over the current patch's scale, so it
+    # does not jump where the frame changes at a patch boundary
+    prev = torch.cat([pts[:, :1], pts[:, :-1]], dim=1)
     seg_first = (b["pos_in_seg"][:, j_idx] == 0) & (t_idx % ps == 0) & pt_in
     diff = torch.where(
-        pt_in & ~seg_first, _clip10(w - prev), torch.zeros_like(w)
+        pt_in & ~seg_first,
+        _clip10((pts - prev) / scales[:, j_idx]),
+        torch.zeros_like(w),
     )
     x = torch.stack([w, diff], dim=-1).reshape(R, P, ps, 2).float()
     inputs = (x, in_seg, seg_id, b["pos_in_seg"])
@@ -1336,55 +1008,65 @@ def build_packed_batch(batch, device, patch_size, max_patches, num_chunks,
     pts_flat = pts.reshape(-1)
     mean_g = means.reshape(-1)[g]
     scale_g = scales.reshape(-1)[g]
-    h_max = int(round(DENSE_HORIZON_RATIO * T))
+    h_max = int(round(R_HI * T))
     k_max = max(1, h_max // (nc * 2))
     t_f = torch.arange(h_max, device=device)
     t_k = torch.arange(k_max, device=device)
     t_tail = torch.arange(HEAD_TAIL_LEN, device=device)
 
-    def seg_means(fc, hh, fut_len, chunks):
-        k = torch.arange(chunks + 1, device=device)
+    def seg_means(fc, hh, fut_len, chunks, k):
         bnd = torch.minimum((hh[..., None] * k) // chunks, fut_len[..., None])
         cnt = torch.clamp(bnd[..., 1:] - bnd[..., :-1], min=1)
         gg = fc.gather(1, bnd)
         return (gg[..., 1:] - gg[..., :-1]) / cnt
 
-    out = {n: [] for n in ("deltas", "y16", "y64", "tail", "elo", "ehi", "ene")}
+    kc = torch.arange(nc + 1, device=device)
+    k16, k64 = (torch.arange(n + 1, device=device) for n in (16, 64))
+    out = {n: [] for n in ("deltas", "y16", "y64", "tail", "elo", "ehi", "ene", "yraw", "wraw", "lsr")}
     for a in range(0, K, pos_chunk):
         sl = slice(a, min(a + pos_chunk, K))
         Lc, hc, Sc, bc = L[sl], h[sl], S[sl], base[sl]
-        mc, sc = mean_g[sl, None], scale_g[sl, None]
+        sloc = _local_scale(pts_flat, bc, Lc, scale_g[sl])
+        out["lsr"].append(torch.log(sloc / scale_g[sl]))
+        mc, sc = mean_g[sl, None], sloc[:, None]
 
-        def framed(idx):  # idx [Pc, n] segment-local point indices
-            v = pts_flat[bc[:, None] + idx.clamp(min=0).minimum(Sc[:, None] - 1)]
-            return _clip10((v - mc) / sc)
-
-        tail_k = torch.clamp(torch.minimum(Lc, hc // (nc * 2)), min=1)
-        tv = framed(Lc[:, None] - 1 - t_k) * (t_k < tail_k[:, None])
-        tail_ref = tv.sum(-1) / tail_k
-
-        fut_len = torch.clamp(torch.minimum(Sc - Lc, hc), min=0)
+        framed, tail_ref, fut_len, eb = _pos_frame(
+            pts_flat, bc, Lc, hc, Sc, mc, sc, nc, t_k, kc
+        )
         fv = framed(Lc[:, None] + t_f) * (t_f < fut_len[:, None])
         fc = torch.cat([torch.zeros_like(fv[:, :1]), fv.cumsum(-1)], dim=-1)
-        seg4 = seg_means(fc, hc, fut_len, nc)
+        seg4 = seg_means(fc, hc, fut_len, nc, kc)
         prev4 = torch.cat([tail_ref[:, None], seg4[:, :-1]], dim=-1)
         out["deltas"].append(seg4 - prev4)
-        kc = torch.arange(nc + 1, device=device)
-        eb = torch.minimum((hc[:, None] * kc) // nc, fut_len[:, None])
         elo, ehi, ene = [], [], []
         for c in range(nc):
             m = (t_f >= eb[:, c, None]) & (t_f < eb[:, c + 1, None])
             ne = m.any(-1)
-            lo = torch.where(m, fv, torch.full_like(fv, float("inf"))).amin(-1)
-            hi = torch.where(m, fv, torch.full_like(fv, float("-inf"))).amax(-1)
+            lo = fv.masked_fill(~m, float("inf")).amin(-1)
+            hi = fv.masked_fill(~m, float("-inf")).amax(-1)
             elo.append(torch.where(ne, lo - tail_ref, torch.zeros_like(lo)))
             ehi.append(torch.where(ne, hi - tail_ref, torch.zeros_like(hi)))
             ene.append(ne)
         out["elo"].append(torch.stack(elo, -1))
         out["ehi"].append(torch.stack(ehi, -1))
         out["ene"].append(torch.stack(ene, -1))
-        out["y16"].append(seg_means(fc, hc, fut_len, 16) - tail_ref[:, None])
-        out["y64"].append(seg_means(fc, hc, fut_len, 64) - tail_ref[:, None])
+        out["y16"].append(seg_means(fc, hc, fut_len, 16, k16) - tail_ref[:, None])
+        # raw future points of each of the 16 sub-chunks (<= SIGMA_PTS evenly
+        # strided ones; each carries weight cnt / n_taken, so the weighted
+        # sum is the all-points sum, exactly so when cnt <= SIGMA_PTS)
+        b16 = torch.minimum((hc[:, None] * k16) // 16, fut_len[:, None])  # [Kc, 17]
+        cnt = b16[:, 1:] - b16[:, :-1]  # [Kc, 16]
+        taken = torch.clamp(torch.minimum(cnt, torch.tensor(SIGMA_PTS, device=device)), min=1)
+        si = torch.arange(SIGMA_PTS, device=device)
+        sub = torch.where(
+            cnt[..., None] > SIGMA_PTS, (si * cnt[..., None]) // SIGMA_PTS, si
+        )  # [Kc, 16, M] offset inside the sub-chunk
+        ok = si < taken[..., None]
+        idx = torch.where(ok, b16[:, :-1, None] + sub, torch.zeros_like(sub))
+        yr = fv.gather(1, idx.flatten(1)).view_as(idx) - tail_ref[:, None, None]
+        out["yraw"].append(yr)
+        out["wraw"].append(ok * (cnt / taken)[..., None])
+        out["y64"].append(seg_means(fc, hc, fut_len, 64, k64) - tail_ref[:, None])
         tidx = Lc[:, None] - HEAD_TAIL_LEN + t_tail
         out["tail"].append(framed(tidx) - tail_ref[:, None])
 
@@ -1392,20 +1074,42 @@ def build_packed_batch(batch, device, patch_size, max_patches, num_chunks,
     level_valid = torch.stack(
         [h >= 16 * min_points_per_chunk, h >= 64 * min_points_per_chunk], dim=-1
     )
-    f = lambda n: _clip10(cat(n)).float()
-    targets = (g, f("deltas"), f("y16"), f("y64"), level_valid, f("tail"),
-               L.float(), h.float(), cat("elo").float(), cat("ehi").float(),
-               cat("ene"), b["weight"])
+    f = lambda n: cat(n).float()  # framed() already clips inputs to +-10
+    targets = (
+        g,
+        f("deltas"),
+        f("y16"),
+        f("y64"),
+        level_valid,
+        f("tail"),
+        L.float(),
+        h.float(),
+        f("elo"),
+        f("ehi"),
+        cat("ene"),
+        b["weight"],
+        f("yraw"),
+        f("wraw"),
+        f("lsr"),
+    )
     return inputs, targets
 
 
 @torch.no_grad()
-def _env_inclusion(batch, device, env_pred, targets, patch_size, max_patches,
-                   num_chunks, pos_chunk=2048):
+def _env_inclusion(
+    batch,
+    device,
+    env_pred,
+    targets,
+    patch_size,
+    max_patches,
+    num_chunks,
+    pos_chunk=2048,
+):
     """Eval diagnostics for the envelope (no grad), over the real
     (weight > 0) listed positions: (future points inside their
-    chunk's [env_lo, env_hi], real future points, summed width in raw
-    units, env_valid chunk count). env_pred = (env_lo, env_hi) [K,
+    chunk's [env_lo, env_hi], real future points, summed width in
+    frame units, env_valid chunk count). env_pred = (env_lo, env_hi) [K,
     chunks] in tail_ref-relative frame units."""
     b = _packed_gather(batch, device)
     pts_flat = b["pts"].double().reshape(-1)
@@ -1416,100 +1120,40 @@ def _env_inclusion(batch, device, env_pred, targets, patch_size, max_patches,
     scale_g = b["scales"].reshape(-1)[g]
     env_lo, env_hi = env_pred
     env_valid, weight = targets[10], targets[11]
-    h_max = int(round(DENSE_HORIZON_RATIO * T))
+    h_max = int(round(R_HI * T))
     k_max = max(1, h_max // (nc * 2))
     t_f = torch.arange(h_max, device=device)
     t_k = torch.arange(k_max, device=device)
-    hit = n = n_w = 0
-    width = 0.0
+    kc = torch.arange(nc + 1, device=device)
+    z = lambda: torch.zeros((), dtype=torch.float64, device=device)
+    hit, n, width, n_w = z(), z(), z(), z()  # GPU accumulators: no per-chunk sync
     for a in range(0, g.shape[0], pos_chunk):
         sl = slice(a, min(a + pos_chunk, g.shape[0]))
         Lc, hc, Sc, bc = L[sl], h[sl], S[sl], base[sl]
-        mc, sc = mean_g[sl, None], scale_g[sl, None]
+        mc = mean_g[sl, None]
+        sc = _local_scale(pts_flat, bc, Lc, scale_g[sl])[:, None]
 
-        def framed(idx):
-            v = pts_flat[bc[:, None] + idx.clamp(min=0).minimum(Sc[:, None] - 1)]
-            return _clip10((v - mc) / sc)
-
-        tail_k = torch.clamp(torch.minimum(Lc, hc // (nc * 2)), min=1)
-        tail_ref = (framed(Lc[:, None] - 1 - t_k) * (t_k < tail_k[:, None])).sum(-1) / tail_k
-        fut_len = torch.clamp(torch.minimum(Sc - Lc, hc), min=0)
+        framed, tail_ref, fut_len, eb = _pos_frame(
+            pts_flat, bc, Lc, hc, Sc, mc, sc, nc, t_k, kc
+        )
         fv = framed(Lc[:, None] + t_f)
-        kc = torch.arange(nc + 1, device=device)
-        eb = torch.minimum((hc[:, None] * kc) // nc, fut_len[:, None])
         c = (t_f[None, :, None] >= eb[:, None, 1:]).sum(-1).clamp(max=nc - 1)
         lo = (env_lo[sl].double() + tail_ref[:, None]).gather(1, c)
         hi = (env_hi[sl].double() + tail_ref[:, None]).gather(1, c)
         real = (t_f < fut_len[:, None]) & (weight[sl, None] > 0)
-        hit += int((real & (fv >= lo) & (fv <= hi)).sum())
-        n += int(real.sum())
+        hit += (real & (fv >= lo) & (fv <= hi)).sum()
+        n += real.sum()
         ev = env_valid[sl] & (weight[sl, None] > 0)
-        wd = (env_hi[sl] - env_lo[sl]).double() * sc
-        width += float(wd[ev].sum())
-        n_w += int(ev.sum())
+        wd = (env_hi[sl] - env_lo[sl]).double()
+        width += (wd * ev).sum()
+        n_w += ev.sum()
     return hit, n, width, n_w
-
-
-
-def _smooth_width(v: torch.Tensor, width: int) -> torch.Tensor:
-    """Moving average along the last dim with edge replication."""
-    if width == 1:
-        return v
-    pad = width // 2
-    padded = torch.nn.functional.pad(v, (pad, pad), mode="replicate")
-    return torch.nn.functional.avg_pool1d(
-        padded.unsqueeze(1), kernel_size=width, stride=1
-    ).squeeze(1)
-
-
-def _smooth3(v: torch.Tensor) -> torch.Tensor:
-    """3-tap moving average along the last dim with edge replication."""
-    return _smooth_width(v, 3)
-
-
-def _roughness(v: torch.Tensor) -> torch.Tensor:
-    """Per-sample mean absolute first difference along the last dim."""
-    return (v[..., 1:] - v[..., :-1]).abs().mean(dim=-1)
 
 
 def _wmean(v, w):
     """Weighted mean of v (broadcast against w) with no host sync;
     exactly 0 when every weight is 0."""
     return (v * w).sum() / w.sum().clamp(min=1.0)
-
-
-def _shape_terms(pred, target, w):
-    """Shape terms at the 64-point level.
-
-    L_s1 is the per-position diff-MAE: the mean L1 between the
-    predicted curve's first differences and the target's, per
-    sample, averaged over the samples valid at this level (weight
-    w, float 0/1). It prices every step position individually -- a
-    step predicted at the wrong position costs twice, once where it
-    is missing and once where it lands. L_s3 is the L1 between the
-    per-sample roughness (mean |first difference|) of the
-    predicted curve and the target's after width-3 smoothing,
-    averaged the same way. Width 9 is diagnostic only (returned,
-    not a loss): at that scale a statistic is phase-insensitive,
-    so the low-frequency shape is supervised position-exactly by
-    the trend loss instead.
-    Returns (loss_s1, loss_s3, rough) as tensors (0 when no sample
-    is valid), rough = ((pred, tgt), ...) for widths 1, 3, 9.
-    """
-    d_pred = pred[..., 1:] - pred[..., :-1]
-    d_tgt = target[..., 1:] - target[..., :-1]
-    loss_s1 = _wmean((d_pred - d_tgt).abs().mean(dim=-1), w)
-    rough = []
-    loss_s3 = None
-    for width in (1, 3, 9):
-        a_pred = _roughness(_smooth_width(pred, width))
-        a_tgt = _roughness(_smooth_width(target, width))
-        rough.append(
-            (_wmean(a_pred.detach(), w), _wmean(a_tgt.detach(), w))
-        )
-        if width == 3:
-            loss_s3 = _wmean((a_pred - a_tgt).abs(), w)
-    return loss_s1, loss_s3, tuple(rough)
 
 
 def _masked_l1(pred, target, w):
@@ -1529,8 +1173,6 @@ def combined_loss_packed(
     phi_pinv,
     level16_weight: float = 0.5,
     trend_weight: float = 0.5,
-    shape_s1_weight: float = 0.5,
-    shape_s3_weight: float = 1.0,
     sigma16_weight: float = 1.0,
     env_weight: float = 1.0,
     env_tau_lo: float = 0.05,
@@ -1551,21 +1193,36 @@ def combined_loss_packed(
     delta_l1, mae16, mae64, diag, aux, has), all values detached 0-d
     tensors (no host sync): aux = (loss_sigma16, loss_env, env_pred)
     with env_pred = (env_lo, env_hi) [K, chunks] only with want_env;
-    has = float [3] flags (level16 / level64 / envelope term had a
-    valid row).
+    has = float [4] valid-row counts (level16 / level64 / envelope).
     """
     x, mask, seg_id, pos_in_seg = inputs
-    (g, deltas, y16f, y64f, level_valid, tail, in_steps, horizon,
-     env_lo_t, env_hi_t, env_valid, weight) = targets
+    (
+        g,
+        deltas,
+        y16f,
+        y64f,
+        level_valid,
+        tail,
+        in_steps,
+        horizon,
+        env_lo_t,
+        env_hi_t,
+        env_valid,
+        weight,
+        yraw,
+        wraw,
+        log_scale_ratio,
+    ) = targets
 
     h = encoder.encode_all(x, mask, seg_id, pos_in_seg)
     cond = torch.stack(
         [
             torch.log(torch.clamp(in_steps, min=1.0)),
             torch.log(torch.clamp(horizon, min=1.0)),
+            log_scale_ratio,
         ],
         dim=-1,
-    )  # [K, 2]
+    )  # [K, 3]
     latent = h.reshape(-1, h.shape[-1])[g] + encoder.cond_proj(cond)
     mu, sigma, env_lo, env_hi = encoder.head(latent)  # mu [K, nc], sigma [K, 16]
 
@@ -1581,18 +1238,21 @@ def combined_loss_packed(
     loss_main = _masked_l1(values, y64f, valid64)
     total = total + loss_main
 
+    # unweighted mean of 4 bins; differs from y16 (real-point bins) by ~1/h
+    # when h is not a multiple of 64 -- accepted as negligible
     pooled16 = values.view(rows, 16, 4).mean(dim=-1)
     loss16 = _masked_l1(pooled16, y16f, valid16)
     total = total + level16_weight * loss16
 
     # sigma16: each sub-chunk's level around its parent chunk's level
-    mu_sel = mu
+    mu_sel = mu.detach()  # sigma16 trains sigma only; mu is fit by loss0 / level terms
     center16 = torch.cumsum(mu_sel, dim=-1).repeat_interleave(
         y16f.shape[-1] // mu_sel.shape[-1], dim=-1
     )
-    s16 = torch.clamp(sigma, min=0.05)
-    nll16 = torch.log(2.0 * s16) + (y16f - center16).abs() / s16
-    loss_sigma16 = _wmean(nll16.mean(dim=-1), valid16)
+    s16 = sigma[..., None]
+    nll16 = torch.log(2.0 * s16) + (yraw - center16[..., None]).abs() / s16
+    wpt = wraw * valid16[:, None, None]  # per-point weight: sub-chunk size x position
+    loss_sigma16 = _wmean(nll16, wpt)
     total = total + sigma16_weight * loss_sigma16
 
     # envelope: pinball on the per-chunk min / max (tail_ref-relative)
@@ -1607,19 +1267,23 @@ def combined_loss_packed(
     loss_trend = _masked_l1(trend, trend_target, valid64)
     total = total + trend_weight * loss_trend
 
-    loss_s1, loss_s3, rough = _shape_terms(values, y64f, valid64)
-    total = total + shape_s1_weight * loss_s1 + shape_s3_weight * loss_s3
+    # residual diagnostics (no gradient): mean |r| and ||r|| / ||trend - mean(trend)||
+    with torch.no_grad():
+        res = _residual.detach()
+        res_abs = _wmean(res.abs().mean(dim=-1), valid64)
+        tc = trend.detach() - trend.detach().mean(dim=-1, keepdim=True)
+        res_ratio = _wmean(res.norm(dim=-1) / tc.norm(dim=-1).clamp(min=1e-8), valid64)
 
-    # has: which terms had any valid row (evaluate averages only over
-    # the batches where a term exists, as the old None-returns did)
-    has = torch.stack([valid16.sum() > 0, valid64.sum() > 0, ev.sum() > 0]).float()
+    # has: valid-row counts per term [16-level, 64-level, envelope, sigma points]; each
+    # term above is a mean over exactly these rows, so evaluate weights by them
+    has = torch.stack([valid16.sum(), valid64.sum(), ev.sum(), wpt.sum()])
     d = lambda t: t.detach()
     aux = (
         d(loss_sigma16),
         d(loss_env),
         (env_lo.detach(), env_hi.detach()) if want_env else None,
     )
-    diag = (d(loss_s1), d(loss_s3), d(loss_trend), rough)
+    diag = (d(loss_trend), res_abs, res_ratio)
     return (total, d(loss0), d(loss16), d(loss_main), diag, aux, has)
 
 
@@ -1633,12 +1297,11 @@ def evaluate(
     batch_cfg,
     level16_weight: float = 0.5,
     trend_weight: float = 0.5,
-    shape_s1_weight: float = 0.5,
-    shape_s3_weight: float = 1.0,
     sigma16_weight: float = 1.0,
     env_weight: float = 1.0,
     env_tau_lo: float = 0.05,
     env_tau_hi: float = 0.95,
+    limit_steps: int = 0,
 ):
     """Returns (combined val loss, delta L1, mae16, mae64, diag, env).
 
@@ -1647,24 +1310,29 @@ def evaluate(
     combined_loss_packed over its listed positions.
     mae16 / mae64 are the head MAEs at the 16 and 64 levels
     (floats or None). env is (mean L_sigma16, mean L_env, point
-    inclusion rate, mean envelope width in raw units) or None
-    (inclusion / width from _env_inclusion). diag is (loss_s1, loss_s3, loss_trend,
-    rough) averaged over the batches that had valid 64-level
-    samples, with rough the per-width (pred, tgt) pairs for
-    widths 1, 3, 9, or None.
+    inclusion rate, mean envelope width in frame units) or None
+    (inclusion / width from _env_inclusion). diag is (loss_trend, mean |residual|,
+    ||residual|| / ||trend - mean(trend)||) averaged over the
+    batches that had
+    valid 64-level samples, or None.
     """
     encoder.eval()
     head.eval()
     z = lambda: torch.zeros((), dtype=torch.float64, device=device)
-    total_sum = nll_sum = mae16_sum = mae64_sum = s16_sum = env_sum = z()
+    nll_sum = mae16_sum = mae64_sum = s16_sum = env_sum = z()
     diag_sum = [z(), z(), z()]
-    rough_sum = [[z(), z()] for _ in range(3)]
-    has_sum = torch.zeros(3, dtype=torch.float64, device=device)
-    pt_hit = pt_n = w_n = 0
-    w_sum = 0.0
+    has_sum = torch.zeros(4, dtype=torch.float64, device=device)
+    pt = torch.zeros(4, dtype=torch.float64, device=device)  # hit, n, width, n_w
+    nb = 0
+    wnb = z()  # total real-position weight (loss0/total are weighted by it)
     for batch in loader:
+        torch.compiler.cudagraph_mark_step_begin()  # reduce-overhead: new graph step
+        if limit_steps > 0 and nb >= limit_steps:
+            break
+        nb += 1
+        batch = _packed_gather(batch, device)  # one H2D copy, shared below
         inputs, targets = build_packed_batch(batch, device, **batch_cfg)
-        total, nll0, mae16, mae64, diag, aux, has = combined_loss_packed(
+        _, nll0, mae16, mae64, diag, aux, has = combined_loss_packed(
             encoder,
             head,
             inputs,
@@ -1672,70 +1340,81 @@ def evaluate(
             phi_pinv,
             level16_weight=level16_weight,
             trend_weight=trend_weight,
-            shape_s1_weight=shape_s1_weight,
-            shape_s3_weight=shape_s3_weight,
             sigma16_weight=sigma16_weight,
             env_weight=env_weight,
             env_tau_lo=env_tau_lo,
             env_tau_hi=env_tau_hi,
             want_env=True,
         )
-        # Sums of terms are masked by `has` so an absent term (value 0)
-        # does not enter the mean; has_sum counts the batches with it.
-        total_sum = total_sum + total.double()
-        nll_sum = nll_sum + nll0.double()
-        mae16_sum = mae16_sum + mae16.double()
-        mae64_sum = mae64_sum + mae64.double()
-        s16_sum = s16_sum + aux[0].double()
-        env_sum = env_sum + aux[1].double()
-        has_sum += has.double()
-        diag_sum[0] = diag_sum[0] + diag[0].double()
-        diag_sum[1] = diag_sum[1] + diag[1].double()
-        diag_sum[2] = diag_sum[2] + diag[2].double()
-        for i, (rp, rt) in enumerate(diag[3]):
-            rough_sum[i][0] = rough_sum[i][0] + rp.double()
-            rough_sum[i][1] = rough_sum[i][1] + rt.double()
-        hit, n, wsum, nw = _env_inclusion(
-            batch, device, aux[2], targets, batch_cfg["patch_size"],
-            batch_cfg["max_patches"], batch_cfg["num_chunks"],
-        )
-        pt_hit += hit
-        pt_n += n
-        w_sum += wsum
-        w_n += nw
+        # total / nll are weighted by the batch's real-position count; every
+        # other term is a mean over its own valid rows, so it is weighted
+        # by that count (c = [n16, n64, n_env]) to pool exactly.
+        wb = targets[11].double().sum()
+        c = has.double()
+        wnb = wnb + wb
+        nll_sum = nll_sum + nll0.double() * wb
+        mae16_sum = mae16_sum + mae16.double() * c[0]
+        mae64_sum = mae64_sum + mae64.double() * c[1]
+        s16_sum = s16_sum + aux[0].double() * c[3]
+        env_sum = env_sum + aux[1].double() * c[2]
+        has_sum += c
+        for i in range(3):
+            diag_sum[i] = diag_sum[i] + diag[i].double() * c[1]
+        pt += torch.stack(_env_inclusion(
+            batch,
+            device,
+            aux[2],
+            targets,
+            batch_cfg["patch_size"],
+            batch_cfg["max_patches"],
+            batch_cfg["num_chunks"],
+        ))
     # one host transfer
     vals = torch.stack(
-        [total_sum, nll_sum, mae16_sum, mae64_sum, s16_sum, env_sum,
-         *diag_sum, *[t for r in rough_sum for t in r], *has_sum]
+        [
+            nll_sum,
+            mae16_sum,
+            mae64_sum,
+            s16_sum,
+            env_sum,
+            *diag_sum,
+            *has_sum,
+            wnb,
+            *pt,
+        ]
     ).tolist()
-    (tot, nll, m16, m64, s16, env, d0, d1, d2, *rest) = vals
-    rough = rest[:6]
-    n16, n64, nev = rest[6:9]
-    nb = len(loader)
-    diag_avg = (
-        (
-            d0 / n64,
-            d1 / n64,
-            d2 / n64,
-            tuple((rough[2 * i] / n64, rough[2 * i + 1] / n64) for i in range(3)),
-        )
-        if n64
-        else None
+    *vals, wnb, pt_hit, pt_n, w_sum, w_n = vals
+    if wnb == 0:
+        raise ValueError("Validation produced no real positions (empty val set).")
+    nll, m16, m64, s16, env, d2, rabs, rrat, n16, n64, nev, nraw = vals
+    # rebuild the total from exactly pooled terms (each averaged over its own
+    # valid rows), mirroring combined_loss_packed
+    r = lambda x, n: x / n if n else 0.0
+    tot = (
+        nll / wnb
+        + r(m64, n64)
+        + level16_weight * r(m16, n16)
+        + sigma16_weight * r(s16, nraw)
+        + env_weight * r(env, nev)
+        + trend_weight * r(d2, n64)
     )
+    diag_avg = (d2 / n64, rabs / n64, rrat / n64) if n64 else None
     return (
-        tot / nb,
-        nll / nb,
+        tot,
+        nll / wnb,
         (m16 / n16 if n16 else None),
         (m64 / n64 if n64 else None),
         diag_avg,
         (
-            s16 / max(n16, 1),
-            env / max(nev, 1),
-            pt_hit / pt_n,
-            w_sum / max(w_n, 1),
-        )
-        if pt_n
-        else None,
+            (
+                s16 / nraw if nraw else 0.0,
+                env / nev if nev else 0.0,
+                pt_hit / pt_n,
+                w_sum / max(w_n, 1),
+            )
+            if pt_n
+            else None
+        ),
     )
 
 
@@ -1753,14 +1432,25 @@ def train(args: argparse.Namespace) -> None:
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if min(args.anchor_head_prob, args.anchor_tail_prob) < 0 or (
+        args.anchor_head_prob + args.anchor_tail_prob > 1.0
+    ):
+        raise ValueError("need --anchor-head-prob, --anchor-tail-prob >= 0 and sum <= 1")
 
     tag_keywords = (
         [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else None
     )
-    min_length = args.patch_size  # one patch is the shortest usable prefix
-    cache_dir = None if args.no_cache else Path(__file__).parent / "data" / ".cache"
+    # shortest series with one valid position (must match PackedDataset)
+    min_length = max(DENSE_MIN_IN_LEN, args.patch_size) + NUM_CHUNKS
+    cache_dir = None
+    if not args.no_cache:
+        # scan parameters in the key: concurrent runs with different
+        # --tags / --patch-size must not share (and overwrite) one cache
+        key_src = f"{Path(args.logs_dir).resolve()}|{min_length}|{tag_keywords}|{args.max_scalars_per_tag}"
+        key = hashlib.sha1(key_src.encode()).hexdigest()[:8]
+        cache_dir = Path(__file__).parent / "data" / ".cache" / key
 
-    series, _ids = load_tfevents_series(
+    series, ids = load_tfevents_series(
         logs_dir=args.logs_dir,
         min_length=min_length,
         tag_keywords=tag_keywords,
@@ -1769,7 +1459,7 @@ def train(args: argparse.Namespace) -> None:
         num_workers=(args.load_workers if args.load_workers > 0 else None),
     )
     train_series, val_series = split_series(
-        series, val_ratio=args.val_ratio, seed=args.seed
+        series, ids, val_ratio=args.val_ratio, seed=args.seed
     )
 
     logger.info(
@@ -1783,31 +1473,36 @@ def train(args: argparse.Namespace) -> None:
         positions=args.packed_positions,
         patch_size=args.patch_size,
         max_patches=args.max_patches,
-        num_chunks=args.num_chunks,
+        num_chunks=NUM_CHUNKS,
     )
     train_dataset = PackedDataset(
         train_series,
         seed=args.seed,
         anchor_head_prob=args.anchor_head_prob,
         anchor_tail_prob=args.anchor_tail_prob,
+        ramp_prob=args.ramp_prob,
+        ramp_max=args.ramp_max,
         **pk,
     )
-    val_dataset = PackedDataset(
-        val_series, seed=args.seed + 10000, train=False, **pk
-    )
+    val_dataset = PackedDataset(val_series, seed=args.seed + 10000, train=False, **pk)
     logger.info(
         "Packed training: %d series, %d points -> %d steps/epoch "
         "(R=%d rows, K=%d positions; points/(R*T) alone would be %d); "
         "val: %d series, %d steps",
-        len(train_dataset.series), train_dataset.total_points,
-        train_dataset.steps, args.packed_rows, args.packed_positions,
-        train_dataset.spec_steps, len(val_dataset.series), val_dataset.steps,
+        len(train_dataset.series),
+        train_dataset.total_points,
+        train_dataset.steps,
+        args.packed_rows,
+        args.packed_positions,
+        train_dataset.spec_steps,
+        len(val_dataset.series),
+        val_dataset.steps,
     )
 
     batch_cfg = dict(
         patch_size=args.patch_size,
         max_patches=args.max_patches,
-        num_chunks=args.num_chunks,
+        num_chunks=NUM_CHUNKS,
         min_points_per_chunk=args.min_points_per_chunk,
     )
     loader_kw = dict(
@@ -1821,22 +1516,28 @@ def train(args: argparse.Namespace) -> None:
         train_dataset, sampler=EpochSampler(train_dataset.steps), **loader_kw
     )
     val_loader = DataLoader(
-        val_dataset, sampler=EpochSampler(val_dataset.steps, fixed_epoch=0),
+        val_dataset,
+        sampler=EpochSampler(val_dataset.steps, fixed_epoch=0),
         **loader_kw,
     )
+    if not 0.0 < args.env_tau_lo < args.env_tau_hi < 1.0:
+        raise ValueError("need 0 < --env-tau-lo < --env-tau-hi < 1")
     model = TrendPredictor(
         patch_size=args.patch_size,
         in_channels=2,
         max_patches=args.max_patches,
-        d_model=128,
+        d_model=args.d_model,
         n_heads=8,
         n_layers=5,
         ffn_mult=2,
-        conv_kernel_size=5,
-        num_chunks=args.num_chunks,
+        num_chunks=NUM_CHUNKS,
         dropout=0.1,
     ).to(device)
-    head = TrendHead(latent_dim=128, hidden_dim=args.head_hidden).to(device)
+    head = TrendHead(
+        latent_dim=args.d_model,
+        hidden_dim=args.head_hidden,
+        fourier_k=args.head_fourier_k,
+    ).to(device)
     # Compiled views for training/eval only. The raw modules stay the
     # source for the optimizer, checkpoints and ONNX export. The loss
     # calls encode_all (not forward) on the encoder, so that method is
@@ -1876,11 +1577,14 @@ def train(args: argparse.Namespace) -> None:
     best_val_loss = float("inf")
     patience_counter = 0
 
+    if len(train_loader) == 0:
+        raise ValueError("Training loader is empty (too few series / too small batch).")
     for epoch in range(1, args.epochs + 1):
         model.train()
         head.train()
         running_loss = torch.zeros((), device=device)
         for step, batch in enumerate(train_loader, start=1):
+            torch.compiler.cudagraph_mark_step_begin()  # reduce-overhead: new graph step
             optimizer.zero_grad(set_to_none=True)
             d_inputs, d_targets = build_packed_batch(batch, device, **batch_cfg)
             loss, *_ = combined_loss_packed(
@@ -1891,8 +1595,6 @@ def train(args: argparse.Namespace) -> None:
                 phi_pinv,
                 level16_weight=args.level16_weight,
                 trend_weight=args.trend_weight,
-                shape_s1_weight=args.shape_s1_weight,
-                shape_s3_weight=args.shape_s3_weight,
                 sigma16_weight=args.w_sigma16,
                 env_weight=args.w_env,
                 env_tau_lo=args.env_tau_lo,
@@ -1934,20 +1636,22 @@ def train(args: argparse.Namespace) -> None:
             batch_cfg,
             level16_weight=args.level16_weight,
             trend_weight=args.trend_weight,
-            shape_s1_weight=args.shape_s1_weight,
-            shape_s3_weight=args.shape_s3_weight,
             sigma16_weight=args.w_sigma16,
             env_weight=args.w_env,
             env_tau_lo=args.env_tau_lo,
             env_tau_hi=args.env_tau_hi,
+            limit_steps=args.limit_val_steps,
         )
 
         marker = ""
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience_counter = 0
-            torch.save(model.state_dict(), pt_path)
-            torch.save(head.state_dict(), head_pt_path)
+            # cfg keeps the model-shape args (--d-model, --head-fourier-k, ...) so a checkpoint can be rebuilt alone
+            # primitives only, so torch.load(weights_only=True) keeps working
+            cfg = {k: v if isinstance(v, (bool, int, float, str, type(None))) else str(v) for k, v in vars(args).items()}
+            torch.save({"state": model.state_dict(), "cfg": cfg}, pt_path)
+            torch.save({"state": head.state_dict(), "cfg": cfg}, head_pt_path)
             marker = " *best*"
         else:
             patience_counter += 1
@@ -1955,42 +1659,26 @@ def train(args: argparse.Namespace) -> None:
         def _fmt(v: float | None) -> str:
             return f"{v:.4f}" if v is not None else "n/a"
 
-        mae_str = f"Val head MAE 16: {_fmt(val_mae16)} 64: {_fmt(val_mae64)}"
-        mae_str += (
-            f" | Val sigma16 NLL: {_fmt(val_env[0] if val_env else None)} "
-            f"env pinball: {_fmt(val_env[1] if val_env else None)} "
-            f"| Val env inclusion: {_fmt(val_env[2] if val_env else None)} "
-            f"width: {_fmt(val_env[3] if val_env else None)}"
+        def _fmtw(v: float | None) -> str:
+            return f"{v:.4g}" if v is not None else "n/a"
+
+        e0, e1, e2, e3 = val_env if val_env else (None, None, None, None)
+
+        lines = [
+            f"Ep {epoch:03d}/{args.epochs:03d}{marker} | "
+            f"loss {train_loss:.4f}/{val_loss:.4f} | "
+            f"dL1 {val_nll:.4f} | "
+            f"MAE16/64 {_fmt(val_mae16)}/{_fmt(val_mae64)}",
+            f"  env: s16_nll {_fmt(e0)} | pinball {_fmt(e1)} | "
+            f"incl {_fmt(e2)} | width {_fmtw(e3)}",
+        ]
+
+        td = val_diag if val_diag is not None else (None, None, None)
+        lines.append(
+            f"  trend: {_fmt(td[0])}  |res|: {_fmtw(td[1])}  "
+            f"|res|/|trend-mean|: {_fmt(td[2])}    LR: {scheduler.get_last_lr()[0]:.6f}"
         )
-        if val_diag is not None:
-            rough_parts = []
-            for name, (rp, rt) in zip(("s1", "s3", "s9"), val_diag[3]):
-                ratio = rp / rt if rt > 0 else 0.0
-                rough_parts.append(f"{name} pred: {rp:.4f} tgt: {rt:.4f} ({ratio:.2f})")
-            shape_str = (
-                "| Val rough "
-                + " ".join(rough_parts)
-                + f" | shape s1: {val_diag[0]:.4f} s3: {val_diag[1]:.4f} "
-                f"trend: {val_diag[2]:.4f}"
-            )
-        else:
-            shape_str = (
-                "| Val rough s1 pred: n/a tgt: n/a s3 pred: n/a tgt: n/a "
-                "s9 pred: n/a tgt: n/a | shape s1: n/a s3: n/a trend: n/a"
-            )
-        logger.info(
-            "Epoch %03d/%03d | Train loss: %.4f | Val loss: %.4f "
-            "| Val delta L1: %.4f | %s %s | LR: %.6f%s",
-            epoch,
-            args.epochs,
-            train_loss,
-            val_loss,
-            val_nll,
-            mae_str,
-            shape_str,
-            scheduler.get_last_lr()[0],
-            marker,
-        )
+        logger.info("\n".join(lines))
 
         if args.patience > 0 and patience_counter >= args.patience:
             logger.info(
@@ -2009,9 +1697,13 @@ def train(args: argparse.Namespace) -> None:
     )
     optimizer.zero_grad(set_to_none=True)  # grads are CUDA-graph outputs
     model.__dict__.pop("encode_all", None)  # drop the compiled override
-    model.load_state_dict(torch.load(pt_path, map_location="cpu", weights_only=True))
+    if not pt_path.exists():
+        raise RuntimeError("no finite validation loss; no checkpoint was saved")
+    model.load_state_dict(
+        torch.load(pt_path, map_location="cpu", weights_only=True)["state"]
+    )
     head.load_state_dict(
-        torch.load(head_pt_path, map_location="cpu", weights_only=True)
+        torch.load(head_pt_path, map_location="cpu", weights_only=True)["state"]
     )
     model_cpu = model.to("cpu")
     head_cpu = head.to("cpu")
@@ -2038,10 +1730,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--patch-size", type=int, default=32)
     parser.add_argument("--head-hidden", type=int, default=128)
+    parser.add_argument("--d-model", type=int, default=128)
+    parser.add_argument("--limit-val-steps", type=int, default=0)
+    parser.add_argument(
+        "--head-fourier-k",
+        type=int,
+        default=1,
+        help="residual path uses sin/cos(2 pi k u), k=1..K (0..4; 8 is Nyquist)",
+    )
     parser.add_argument(
         "--min-points-per-chunk",
         type=int,
-        default=2,
+        default=1,
         help="A level is supervised only when the horizon gives each of "
         "its chunks at least this many points",
     )
@@ -2058,21 +1758,6 @@ def parse_args() -> argparse.Namespace:
         help="Weight of the trend term (L1 between the head's trend and "
         "the target's least-squares projection onto the cosine basis). "
         "0 disables it",
-    )
-    parser.add_argument(
-        "--shape-s1-weight",
-        type=float,
-        default=0.5,
-        help="Weight of the width-1 diff-MAE term (per-position L1 "
-        "between the predicted and target first differences at 64 "
-        "points). 0 disables it",
-    )
-    parser.add_argument(
-        "--shape-s3-weight",
-        type=float,
-        default=1.0,
-        help="Weight of the width-3 roughness matching term (same "
-        "statistic after a 3-tap moving-average smoothing). 0 disables it",
     )
     parser.add_argument(
         "--w-sigma16",
@@ -2101,17 +1786,22 @@ def parse_args() -> argparse.Namespace:
         help="Quantile of the envelope upper edge; higher = wider band",
     )
     parser.add_argument("--max-patches", type=int, default=256)
-    parser.add_argument(
-        "--num-chunks",
-        type=int,
-        default=4,
-        help="Number of chunks to split the horizon into",
-    )
-    parser.add_argument("--max-horizon-ratio", type=float, default=0.50)
-    parser.add_argument("--min-horizon-ratio", type=float, default=0.05)
     parser.add_argument("--packed-rows", type=int, default=128)
     parser.add_argument("--packed-positions", type=int, default=24576)
     parser.add_argument("--anchor-head-prob", type=float, default=0.2)
+    parser.add_argument(
+        "--ramp-prob",
+        type=float,
+        default=0.25,
+        help="per-segment probability of a linear ramp "
+        "augmentation (packed training only)",
+    )
+    parser.add_argument(
+        "--ramp-max",
+        type=float,
+        default=2.0,
+        help="ramp delta ~ U(+-ramp_max * p90-p10 scale)",
+    )
     parser.add_argument("--anchor-tail-prob", type=float, default=0.2)
     parser.add_argument("--val-ratio", type=float, default=0.2)
     parser.add_argument("--epochs", type=int, default=30)

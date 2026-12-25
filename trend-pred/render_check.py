@@ -28,16 +28,16 @@ the deployed tbpeek frontend:
   causal frame of the prefix (patch j normalized by the mean and
   the p90 - p10 scale -- fallbacks: pop std, then 1.0 -- of the
   points up to its own end). The tail reference, the head tail and
-  the restore below use the origin frame: the full-prefix mean /
-  scale (the last patch's frame), norm = clip((v - mean) / scale,
+  the restore below use the origin frame: the full-prefix mean and the
+  p90 - p10 scale of the last min(n, 512) points (train.origin_scale), norm = clip((v - mean) / scale,
   -10, 10).
 - encoder input x: [1, 256, 32, 2] patch-major; channels per point are
   [value, clip(diff of value, -10, 10) with diff[0] = 0];
   zero padding. mask [1, 256] bool for patches < ceil(n / 32);
   last_idx = num_patches - 1; in_steps = float32(n);
-  horizon_steps = float32(horizon).
+  horizon_steps = float32(horizon); log_scale_ratio as above.
 - the encoder declares exactly the inputs x / mask / last_idx /
-  in_steps / horizon_steps; the value channel carries the
+  in_steps / horizon_steps / log_scale_ratio (= log(scale / full-prefix scale)); the value channel carries the
   per-patch-framed prefix itself.
 - restore: tailK = max(1, min(n, max(1, horizon // 8))); tailRef = mean
   of the last tailK normalized prefix values; chunk level[c] =
@@ -82,85 +82,53 @@ ROOT = Path(__file__).resolve().parent  # trend-pred/
 sys.path.insert(0, str(ROOT))
 from train import (
     MAX_ABS_VALUE,
-    causal_patch_normalize,
-    instance_norm_scale,
+    causal_patch_frames,
+    _apply_patch_frames,
+    origin_scale,
+    load_tfevents_series,
 )
-
-SIZE_GUIDANCE = {
-    "scalars": 0,  # 0 = keep every scalar event (no reservoir sampling)
-    "images": 1,
-    "audio": 1,
-    "histograms": 1,
-    "compressedHistograms": 1,
-    "tensors": 1,
-}
 
 
 def load_series(data_dir: Path) -> tuple[list[tuple[Path, str, np.ndarray]], int]:
-    """Read every scalar series under data_dir.
+    """Read every scalar series under data_dir the way train.py does
+    (files merged per run directory, step rewinds split into segments).
 
-    Returns ((file, tag, values float64) list, skipped count). The
-    per-series processing mirrors train.py's _load_single_tfevents_file.
+    Returns ((run dir, tag[#segment], values float64) list, skipped count).
     """
-    from tensorboard.backend.event_processing.event_accumulator import (
-        EventAccumulator,
-    )
-
-    files = sorted(
-        p for p in data_dir.rglob("*") if p.is_file() and "tfevents" in p.name
+    series, ids = load_tfevents_series(
+        data_dir, min_length=MIN_LENGTH, max_scalars_per_tag=0, num_workers=1
     )
     out: list[tuple[Path, str, np.ndarray]] = []
     skipped = 0
-    for ef in files:
-        try:
-            ea = EventAccumulator(str(ef), size_guidance=SIZE_GUIDANCE)
-            ea.Reload()
-        except Exception as e:
-            print(f"warning: failed to load {ef}: {e}", file=sys.stderr)
+    for v, (d, tag, seg) in zip(series, ids):
+        if np.abs(v).max() > MAX_ABS_VALUE or np.std(v) < 1e-8:
+            skipped += 1
             continue
-        for tag in ea.Tags().get("scalars", []):
-            try:
-                events = ea.Scalars(tag)
-            except Exception:
-                skipped += 1
-                continue
-            # Skip series containing non-finite or extreme values.
-            if any(
-                not math.isfinite(e.value) or abs(e.value) > MAX_ABS_VALUE
-                for e in events
-            ):
-                skipped += 1
-                continue
-            events.sort(key=lambda x: (x.step, x.wall_time))
-            dedup: dict[int, float] = {}
-            for e in events:
-                if math.isfinite(e.value):
-                    dedup[e.step] = e.value
-            if len(dedup) < MIN_LENGTH:
-                skipped += 1
-                continue
-            values = np.array(list(dedup.values()), dtype=np.float32)
-            if np.std(values) < 1e-8:
-                skipped += 1
-                continue
-            out.append((ef, tag, values.astype(np.float64)))
+        out.append((Path(d), tag if seg == 0 else f"{tag}#{seg}", v.astype(np.float64)))
     return out, skipped
 
 
-def build_input(prefix: np.ndarray, horizon: int):
+def build_input(prefix: np.ndarray, horizon: int, enc_has_lsr: bool = True):
     """Encoder feeds for one prefix. Returns (feeds, norm, mean,
     scale) where norm / mean / scale are the ORIGIN frame
-    (full-prefix statistics = the last patch's frame) used for
+    (full-prefix mean, scale of the last min(L, 512) points) used for
     the tail reference, the head tail and the restore; the value
-    channel itself is built from the per-patch causal frame."""
+    channel itself is built from the per-patch causal frame.
+    Encoders exported before the log_scale_ratio input existed take
+    the full-prefix scale as the origin scale and no ratio feed."""
     n = len(prefix)
     mean = float(np.mean(prefix))
-    scale = instance_norm_scale(prefix)
+    scale, scale_global = origin_scale(prefix)
+    if not enc_has_lsr:
+        scale = scale_global
     norm = np.clip((prefix.astype(np.float64) - mean) / scale, -10.0, 10.0)
-    base = causal_patch_normalize(prefix, PATCH)
+    means, patch_scales = causal_patch_frames(prefix, PATCH)
+    base = _apply_patch_frames(prefix, means, patch_scales, PATCH)
     x = np.zeros((MAX_PATCHES * PATCH, 2), dtype=np.float32)
+    # raw point difference over the current patch's scale (matches
+    # train.build_packed_batch)
     diffs = np.zeros(n, dtype=np.float64)
-    diffs[1:] = base[1:] - base[:-1]
+    diffs[1:] = np.diff(prefix.astype(np.float64)) / np.repeat(patch_scales, PATCH)[1:n]
     x[:n, 0] = base.astype(np.float32)
     x[:n, 1] = np.clip(diffs, -10.0, 10.0).astype(np.float32)
     x = x.reshape(1, MAX_PATCHES, PATCH, 2)
@@ -174,10 +142,14 @@ def build_input(prefix: np.ndarray, horizon: int):
         "in_steps": np.array([n], dtype=np.float32),
         "horizon_steps": np.array([horizon], dtype=np.float32),
     }
+    if enc_has_lsr:
+        feeds["log_scale_ratio"] = np.array(
+            [math.log(scale / scale_global)], dtype=np.float32
+        )
     return feeds, norm, mean, scale
 
 
-def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool):
+def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool, enc_has_lsr: bool = True):
     total = len(series)
     window = series[-MAX_WINDOW:] if total > MAX_WINDOW else series
     wsplit = max(1, int(len(window) * 0.8))
@@ -185,8 +157,11 @@ def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool):
     future = window[wsplit:]
     horizon = len(future)
     split = total - horizon
-    n = len(prefix)
-    feeds, norm, mean, scale = build_input(prefix, horizon)
+    # Training only sees whole-patch inputs: drop the oldest points so
+    # the last patch is full (the plotted prefix stays untrimmed).
+    model_prefix = prefix[len(prefix) % PATCH :] if len(prefix) >= PATCH else prefix
+    n = len(model_prefix)
+    feeds, norm, mean, scale = build_input(model_prefix, horizon, enc_has_lsr)
     res = enc.run(None, feeds)
     vals = {o.name: v for o, v in zip(enc.get_outputs(), res)}
     mu = np.asarray(vals["mu"], dtype=np.float64).reshape(-1)
@@ -222,6 +197,10 @@ def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool):
     hvals = {o.name: v for o, v in zip(head.get_outputs(), hres)}
     hv = np.asarray(hvals["values"], dtype=np.float64).reshape(-1)
     head_vals = mean + scale * (tail_ref + hv)
+    if horizon < 64:
+        # the 64-point level is never supervised below h = 64 (see
+        # build_packed_batch level_valid): fall back to the chunk levels
+        head_vals = np.repeat(levels, 64 // CHUNKS)
 
     rho_band = None
     if "rho" in vals:
@@ -311,6 +290,7 @@ def main() -> None:
     enc = ort.InferenceSession(args.encoder, providers=["CPUExecutionProvider"])
     head = ort.InferenceSession(args.head, providers=["CPUExecutionProvider"])
     head_has_tail = any(i.name == "tail" for i in head.get_inputs())
+    enc_has_lsr = any(i.name == "log_scale_ratio" for i in enc.get_inputs())
     print(f"encoder inputs: {[i.name for i in enc.get_inputs()]}")
 
     data_dir = resolve_dir(args.data_dir, ROOT / "samples", project_relative=True)
@@ -329,7 +309,7 @@ def main() -> None:
 
     used_names: dict[str, int] = {}
     for ef, tag, series in series_list:
-        r = run_forecast(enc, head, series, head_has_tail)
+        r = run_forecast(enc, head, series, head_has_tail, enc_has_lsr)
         split, horizon = r["split"], r["horizon"]
         prefix, future = r["prefix"], r["future"]
         length = r["total"]

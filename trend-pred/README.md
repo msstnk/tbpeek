@@ -1,25 +1,26 @@
 # trend-pred
 
-Training code for the models behind tbpeek's **AI Prediction** feature: a generic forecaster for TensorBoard scalar curves. Given a prefix of a scalar series, an encoder predicts the mean level of four consecutive chunks of the horizon, each with an uncertainty scale, plus a latent vector. A separate small refiner model then raises the prediction resolution in two quadrupling steps (4 → 16 → 64 points) so the frontend can draw a more detailed curve as its CPU budget allows.
+Training code for the models behind tbpeek's **AI Prediction** feature: a generic forecaster for TensorBoard scalar curves. Given a prefix of a scalar series, an encoder predicts the level of four consecutive chunks of the horizon with uncertainty and envelope outputs, and a small TrendHead turns those into a 64-point curve.
 
 ## Task and outputs
 
-- Input: a variable-length prefix of a scalar series (16 to 10,240 points).
-- Encoder target: the following horizon (5–50% of the prefix length), split into 4 chunks. For each chunk the encoder outputs `mu` (the chunk's mean, as a delta from the previous chunk's mean; the first chunk is relative to the input's tail mean) and `sigma` (a Laplace scale for that mean), plus `latent` (the conditioned last-patch representation, 128 dims).
-- Refiner: takes `latent` and the current prediction as chunk mean *levels* (cumulative sums of `mu`) and returns levels at 4× the resolution. Each parent chunk produces three signed splits `(d_mid, d_left, d_right)` — two doubling steps composed into one call — with children `(parent − d_mid − d_left, parent − d_mid + d_left, parent + d_mid − d_right, parent + d_mid + d_right)`, so the children always average to the parent value: refinement adds shape only. It predicts values only, no distribution; the band remains the encoder's 4-chunk `sigma`. A factor-2 mode (one split `d` per parent, children `(parent − d, parent + d)`, chain 4 → 8 → 16 → 32 → 64) is retained as an alternative (`--refiner-factor 2`).
-- Losses: Laplace negative log-likelihood over the encoder's four chunk deltas, plus an L1 loss on the refiner's levels at each supervised resolution (16/64 with factor 4; 8/16/32/64 with factor 2). A resolution is supervised for a sample only when the horizon gives each of its chunks at least 2 points. The refiner chain is trained free-running, on the encoder's own predictions, exactly as at inference time.
-- A/B (30 epochs, identical data, best checkpoint): factor 4 vs factor 2 — val encoder NLL 0.3129 vs 0.3102; refiner MAE at 16: 0.3323 vs 0.3332, at 64: 0.3173 vs 0.3189. Equal-or-better at the shared resolutions with 2 refiner calls instead of 4 and 1/3 the point processing, so factor 4 is the standard.
+- Input: a variable-length prefix (at least 36 points = one 32-point patch + 4 future points; up to `--max-patches` × `--patch-size` = 8,192 points).
+- Horizon: a fraction of the prefix length, split into 4 chunks.
+- Encoder outputs (`trend_predictor.onnx`):
+  - `mu` `[B, 4]`: chunk mean levels as deltas (the first relative to the prefix tail mean).
+  - `sigma` `[B, 16]`: Laplace scales of the 16 sub-chunk levels around their parent chunk's level.
+  - `env_lo` / `env_hi` `[B, 4]`: per-chunk min / max envelope of the future points.
+  - `latent` `[B, d_model]`: conditioned last-patch representation, fed to the TrendHead.
+- TrendHead outputs (`trend_head.onnx`; inputs `latent`, `mu`, `tail`): `values` `[B, 64]` = `trend` + `residual`.
+  - `trend`: a 7-term cosine basis whose chunk means are projected onto the encoder's levels.
+  - `residual`: a per-point MLP followed by a light 1D conv along the 64-point axis, then projected to zero mean inside each chunk, so chunk means stay equal to the encoder levels.
+  - It is supervised only when the horizon is at least 64 points (`--min-points-per-chunk`, default 1).
 
-## Preprocessing
+## Frames and preprocessing
 
-Each sampled series is normalized by its own input window (mean/std, with a std floor of `max(|mean| * 1e-3, 1e-4)`), clipped to ±10, and turned into patches of 64 points with three channels: the normalized value; its first difference (the first value is prepended, so the diff is defined at every position; also clipped to ±10); and an `is_valid` channel marking real points versus right padding. At most 160 patches are used; longer inputs are taken from the tail.
-
-## Models
-
-`model.py` — two models, exported as two ONNX files:
-
-- **Encoder** (`TrendPredictor`, ~0.97M parameters): a 5-layer Transformer (`d_model` 128) with a depthwise-convolution front end, RMSNorm and SwiGLU blocks, built only from ONNX-friendly operations (no SDPA). It is conditioned on `log(in_steps)` and `log(horizon_steps)`, so a single model serves all prefix/horizon combinations. The exported graph (`trend_predictor.onnx`) takes `x` / `mask` / `last_idx` / `in_steps` / `horizon_steps` and returns `mu` / `sigma` `[batch, 4]` and `latent` `[batch, 128]`.
-- **Refiner** (`RefinerModel`, ~0.12M parameters): a per-chunk MLP (latent + value / neighbours / position → splits) with a dynamic chunk-count axis. The exported graph (`trend_refiner.onnx`) takes `latent` `[batch, 128]`, `values_in` `[batch, N]` and `pos` `[batch, N]` (chunk center fractions) and returns `values` `[batch, 4N]` for any N, so one file serves both refinement steps.
+- Encoder input: patches of 32 points with two channels, the value and its first difference, both clipped to ±10. Each patch is normalized by its own causal frame (statistics of the prefix up to that patch's end).
+- Origin frame (used for targets and for restoring predictions): mean = full-prefix mean; scale = p90 − p10 of the last `min(L, 512)` points, falling back to that window's std, then to the full-prefix scale (p90 − p10, then std, then 1.0).
+- Conditioning: `log(in_steps)`, `log(horizon_steps)` and `log(scale_local / scale_global)` (the encoder ONNX inputs `in_steps`, `horizon_steps`, `log_scale_ratio`).
 
 ## Training
 
@@ -28,9 +29,37 @@ uv sync --no-install-project
 .venv/bin/python train.py --logs-dir /path/to/tfevents-root --output-dir ./outputs
 ```
 
-- `--logs-dir` (required) is scanned recursively for `events.out.tfevents.*`; the parsed series are cached as a pickle under the output directory.
-- Each epoch samples 100,000 (prefix, horizon) pairs — prefix length log-uniform, horizon ratio uniform in 0.05–0.50 — and 20% of the files are held out for validation. Defaults: batch size 256, 30 epochs, lr 3e-4. See `train.py --help` for all options.
-- The best checkpoints (by combined validation loss) are reloaded and exported to `trend_predictor.onnx` and `trend_refiner.onnx` in the output directory.
+- Data: `--logs-dir` is scanned recursively for `events.out.tfevents.*`. Parsed series are cached under `data/.cache/<key>/` (key = sha1 of the resolved logs dir and scan parameters; flat float32 file plus a JSON index; `--no-cache` disables). The train/val split is by run (`--val-ratio`); with a single run it splits by series.
+- Packed all-position training: several series share each row of `--packed-rows` rows; every full patch is a candidate supervised position, and `--packed-positions` of them are kept per step.
+  - Horizon ratio r = h / L per position: 0.25 with probability 0.5, otherwise log-uniform in [0.05, 0.50]; h is clipped to the segment, and positions that fall below 4 points are dropped.
+  - Position sampling is balanced over `log2(L)` bins (weight inversely proportional to the bin's candidates, capped at 4× the median).
+  - Segment start is drawn from a head-anchor / tail-anchor / uniform mixture; samples are sign-flipped at random and get a linear ramp with probability `--ramp-prob`.
+  - Validation is deterministic and covers every position with r = 0.25.
+- Losses (weights in parentheses):
+  - delta L1 on `mu`;
+  - L1 of the head's 64-point values, plus pooled 16-level means (`--level16-weight`) and the cosine-trend projection (`--trend-weight`);
+  - sigma: Laplace NLL of the raw future points of each sub-chunk around the detached parent chunk level (`--w-sigma16`);
+  - envelope: pinball loss on per-chunk min / max with quantiles `--env-tau-lo` / `--env-tau-hi` (`--w-env`).
+- Each epoch logs validation loss, MAE at 16/64 points, `s16_nll`, pinball loss, envelope inclusion rate and width, and residual diagnostics (`|res|`, `|res|/|trend-mean|`).
+- The best checkpoint (by validation loss) is exported to `trend_predictor.onnx` and `trend_head.onnx` in `--output-dir`.
+
+### Flags (defaults)
+
+| Group | Flags |
+|---|---|
+| Data | `--logs-dir` (required), `--tags` (substring filter), `--val-ratio` 0.2, `--load-workers` 0 (auto), `--max-scalars-per-tag` 0 (all), `--no-cache` |
+| Model | `--patch-size` 32, `--max-patches` 256, `--d-model` 128, `--head-hidden` 128, `--head-fourier-k` 1 |
+| Sampling | `--packed-rows` 128, `--packed-positions` 24576, `--anchor-head-prob` 0.2, `--anchor-tail-prob` 0.2, `--ramp-prob` 0.25, `--ramp-max` 2.0 |
+| Loss | `--min-points-per-chunk` 1, `--level16-weight` 0.5, `--trend-weight` 0.5, `--w-sigma16` 1.0, `--w-env` 1.0, `--env-tau-lo` 0.05, `--env-tau-hi` 0.95 |
+| Run | `--output-dir` ./outputs, `--epochs` 30, `--lr` 3e-4, `--patience` 0 (off), `--num-workers` 4, `--seed` 42, `--limit-val-steps` 0, `--no-compile` |
+
+## Render check
+
+```bash
+.venv/bin/python render_check.py --encoder outputs/trend_predictor.onnx --head outputs/trend_head.onnx --data-dir samples --out-dir renders
+```
+
+Runs the exported pair on series read straight from tfevents files and writes one PNG per series (history, true future, chunk levels with ±2σ band, envelope, 64-point curve), with inclusion statistics. Optional: `--tags`.
 
 ## Open data
 
@@ -45,6 +74,4 @@ Sources, download/conversion methods and measured statistics live in [open_data.
 
 ## Use in tbpeek
 
-tbpeek serves the exported models under `app/assets/` and runs them in the browser (onnxruntime-web, WebAssembly). The frontend feeds the Base run's raw points (no EMA, no downsampling; tail-capped at 10,240) with the horizon fixed at 25% of the input. When the encoder returns, it immediately restores the four chunk means by cumulative summation and denormalization and draws them as a dashed line with a ±2σ band. It then calls the refiner twice (4 → 16 → 64), measuring the CPU time of each call and redrawing the line at the finer resolution while the measured load stays within budget; the band is not refined.
-
-This directory is an independent project (its own `pyproject.toml`); the tbpeek application does not depend on it at runtime.
+tbpeek serves the exported models under `app/assets/` and runs them in the browser (onnxruntime-web). This directory is an independent project (its own `pyproject.toml`); the tbpeek application does not depend on it at runtime. The frontend's frame computation must follow the origin-frame rule above (recent-window scale, `log_scale_ratio` input).
