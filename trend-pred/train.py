@@ -660,9 +660,6 @@ DENSE_HORIZON_RATIO = 0.25
 DENSE_MIN_IN_LEN = 32
 
 
-PACKED_ROW_PATCHES = 256  # patches per packed row (== --max-patches)
-
-
 class PackedDataset(Dataset):
     """Packed training / validation batches.
 
@@ -726,7 +723,7 @@ class PackedDataset(Dataset):
         self.ramp_prob = ramp_prob if train else 0.0  # validation: never
         self.ramp_max = ramp_max
         # shortest series with one (fallback) position: 1 patch + num_chunks
-        min_len = DENSE_MIN_IN_LEN + num_chunks
+        min_len = max(DENSE_MIN_IN_LEN, patch_size) + num_chunks
         self.series = [s for s in series_list if len(s) >= min_len]
         if not self.series:
             raise ValueError(f"No series meets the minimum length of {min_len}.")
@@ -1463,7 +1460,8 @@ def train(args: argparse.Namespace) -> None:
     tag_keywords = (
         [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else None
     )
-    min_length = args.patch_size  # one patch is the shortest usable prefix
+    # shortest series with one valid position (must match PackedDataset)
+    min_length = max(DENSE_MIN_IN_LEN, args.patch_size) + args.num_chunks
     cache_dir = None
     if not args.no_cache:
         key = hashlib.sha1(str(Path(args.logs_dir).resolve()).encode()).hexdigest()[:8]
@@ -1600,6 +1598,8 @@ def train(args: argparse.Namespace) -> None:
     best_val_loss = float("inf")
     patience_counter = 0
 
+    if len(train_loader) == 0:
+        raise ValueError("Training loader is empty (too few series / too small batch).")
     for epoch in range(1, args.epochs + 1):
         model.train()
         head.train()
