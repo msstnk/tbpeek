@@ -574,10 +574,14 @@ if _NUMBA_AVAILABLE:
         lev64,
         level_valid,
         tail,
+        env_lo,
+        env_hi,
+        env_valid,
     ):
         span_len = span.shape[0]
         n_positions = valid.shape[0]
         fc = np.empty(span_len + 1, dtype=np.float64)
+        fv = np.empty(span_len, dtype=np.float64)
         bnd = np.empty(65, dtype=np.int64)
         seg = np.empty(64, dtype=np.float64)
         any_valid = False
@@ -637,8 +641,23 @@ if _NUMBA_AVAILABLE:
                     x = 10.0
                 elif x < -10.0:
                     x = -10.0
+                fv[t] = x
                 fc[t + 1] = fc[t] + x
             _seg_means_into(fc, fut_len, h, num_chunks, bnd, seg)
+            # Envelope: exact min / max of the framed future points per
+            # chunk, tail_ref-relative, NOT clipped (spans +/-20).
+            for k in range(num_chunks):
+                if bnd[k + 1] > bnd[k]:
+                    lo = fv[bnd[k]]
+                    hi = lo
+                    for t in range(bnd[k] + 1, bnd[k + 1]):
+                        if fv[t] < lo:
+                            lo = fv[t]
+                        if fv[t] > hi:
+                            hi = fv[t]
+                    env_lo[i, k] = lo - tail_ref
+                    env_hi[i, k] = hi - tail_ref
+                    env_valid[i, k] = valid[i]
             prev = tail_ref
             for k in range(num_chunks):
                 deltas[i, k] = seg[k] - prev
@@ -864,6 +883,9 @@ def _dense_position_targets_numpy(
     }
     level_valid = np.zeros((n_positions, 2), dtype=np.bool_)
     tail = np.zeros((n_positions, HEAD_TAIL_LEN), dtype=np.float64)
+    env_lo = np.zeros((n_positions, num_chunks), dtype=np.float64)
+    env_hi = np.zeros((n_positions, num_chunks), dtype=np.float64)
+    env_valid = np.zeros((n_positions, num_chunks), dtype=np.bool_)
 
     for i in range(n_positions):
         L = int(in_len[i])
@@ -886,6 +908,12 @@ def _dense_position_targets_numpy(
             return (fc[b[1:]] - fc[b[:-1]]) / cnt
 
         chunk_means = seg_means(num_chunks)
+        eb = np.clip((h * np.arange(num_chunks + 1)) // num_chunks, 0, len(fut))
+        for k in range(num_chunks):
+            if eb[k + 1] > eb[k]:
+                env_lo[i, k] = fut[eb[k] : eb[k + 1]].min() - tail_ref
+                env_hi[i, k] = fut[eb[k] : eb[k + 1]].max() - tail_ref
+                env_valid[i, k] = valid[i]
         prev = tail_ref
         for k in range(num_chunks):
             deltas[i, k] = chunk_means[k] - prev
@@ -910,6 +938,10 @@ def _dense_position_targets_numpy(
         "y64": np.clip(levels[64], -10.0, 10.0).astype(np.float32),
         "level_valid": level_valid,
         "tail": np.clip(tail, -10.0, 10.0).astype(np.float32),
+        # env targets are tail_ref-relative and unclipped (+/-20)
+        "env_lo": env_lo.astype(np.float32),
+        "env_hi": env_hi.astype(np.float32),
+        "env_valid": env_valid,
         "in_steps": in_len.astype(np.float32),
         "horizon": horizon.astype(np.float32),
     }
@@ -934,6 +966,9 @@ def _dense_position_targets_numba(
     lev64 = np.zeros((n_positions, 64), dtype=np.float64)
     level_valid = np.zeros((n_positions, 2), dtype=np.bool_)
     tail = np.zeros((n_positions, HEAD_TAIL_LEN), dtype=np.float64)
+    env_lo = np.zeros((n_positions, num_chunks), dtype=np.float64)
+    env_hi = np.zeros((n_positions, num_chunks), dtype=np.float64)
+    env_valid = np.zeros((n_positions, num_chunks), dtype=np.bool_)
     _dense_targets_kernel(
         np.asarray(span, dtype=np.float64),
         np.asarray(means, dtype=np.float64),
@@ -953,6 +988,9 @@ def _dense_position_targets_numba(
         lev64,
         level_valid,
         tail,
+        env_lo,
+        env_hi,
+        env_valid,
     )
     return {
         "valid": valid,
@@ -961,6 +999,10 @@ def _dense_position_targets_numba(
         "y64": np.clip(lev64, -10.0, 10.0).astype(np.float32),
         "level_valid": level_valid,
         "tail": np.clip(tail, -10.0, 10.0).astype(np.float32),
+        # env targets are tail_ref-relative and unclipped (+/-20)
+        "env_lo": env_lo.astype(np.float32),
+        "env_hi": env_hi.astype(np.float32),
+        "env_valid": env_valid,
         "in_steps": in_len.astype(np.float32),
         "horizon": horizon.astype(np.float32),
     }
@@ -1341,6 +1383,9 @@ def build_dense_batch(raw, device, patch_size, max_patches, num_chunks,
     y16 = torch.zeros(bsz, P, 16, dtype=torch.float64, device=device)
     y64 = torch.zeros(bsz, P, 64, dtype=torch.float64, device=device)
     tail = torch.zeros(bsz, P, HEAD_TAIL_LEN, dtype=torch.float64, device=device)
+    env_lo = torch.zeros(bsz, P, num_chunks, dtype=torch.float64, device=device)
+    env_hi = torch.zeros_like(env_lo)
+    env_ne = torch.zeros(bsz, P, num_chunks, dtype=torch.bool, device=device)
     h_max = int(round(ratio * P * ps))
     k_max = max(1, h_max // (num_chunks * 2))
     t_f = torch.arange(h_max, device=device)
@@ -1381,6 +1426,17 @@ def build_dense_batch(raw, device, patch_size, max_patches, num_chunks,
         seg4 = seg_means(fc, hc, fut_len, num_chunks)
         prev4 = torch.cat([tail_ref[..., None], seg4[..., :-1]], dim=-1)
         deltas[:, sl_] = seg4 - prev4
+        # envelope: masked min / max of the framed future per chunk
+        kc = torch.arange(num_chunks + 1, device=device)
+        eb = torch.minimum((hc[..., None] * kc) // num_chunks, fut_len[..., None])
+        for c in range(num_chunks):
+            m = (t_f >= eb[..., c, None]) & (t_f < eb[..., c + 1, None])
+            ne = m.any(-1)
+            lo = torch.where(m, fv, torch.full_like(fv, float("inf"))).amin(-1)
+            hi = torch.where(m, fv, torch.full_like(fv, float("-inf"))).amax(-1)
+            env_lo[:, sl_, c] = torch.where(ne, lo - tail_ref, torch.zeros_like(lo))
+            env_hi[:, sl_, c] = torch.where(ne, hi - tail_ref, torch.zeros_like(hi))
+            env_ne[:, sl_, c] = ne
         y16[:, sl_] = seg_means(fc, hc, fut_len, 16) - tail_ref[..., None]
         y64[:, sl_] = seg_means(fc, hc, fut_len, 64) - tail_ref[..., None]
 
@@ -1397,8 +1453,10 @@ def build_dense_batch(raw, device, patch_size, max_patches, num_chunks,
     in_steps = (L[None, :].expand(bsz, -1).float() * mask)
     horizon = (h.float() * mask)
     inputs = (x, mask, last_idx)
+    # env targets span +/-20 (clipped points minus tail_ref): never clipped
+    env_valid = env_ne & valid[..., None]
     targets = (valid, zf(deltas), zf(y16), zf(y64), level_valid, zf(tail),
-               in_steps, horizon)
+               in_steps, horizon, env_lo.float(), env_hi.float(), env_valid)
     return inputs, targets
 
 
@@ -1437,7 +1495,8 @@ def combined_loss_dense(
     or None.
     """
     x, mask, _last_idx = inputs
-    pos_valid, deltas, y16, y64, level_valid, tail, in_steps, horizon = targets
+    (pos_valid, deltas, y16, y64, level_valid, tail, in_steps, horizon,
+     env_lo_t, env_hi_t, env_valid) = targets
     bsz, n_pos = pos_valid.shape
 
     h = encoder.encode_all(x, mask)
