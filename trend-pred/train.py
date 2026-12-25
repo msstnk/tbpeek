@@ -584,6 +584,7 @@ DENSE_HORIZON_RATIO = 0.25
 # train horizon ratio r = h / L: this value with prob. 0.5, else log-uniform
 # in [R_LO, R_HI]; h <= R_HI * T bounds the future buffers of a batch
 R_LO, R_HI = 0.05, 0.50
+L_WEIGHT_CAP = 4.0  # train position sampling: bin weight <= cap * median bin weight
 SIGMA_PTS = 64  # max raw points per sub-chunk in the sigma NLL
 DENSE_MIN_IN_LEN = 32
 
@@ -837,7 +838,17 @@ class PackedDataset(Dataset):
             np.concatenate(c).astype(np.int64) for c in cols
         )
         if len(g) > K:
-            keep = np.sort(rng.choice(len(g), K, replace=False))
+            prob = None
+            if self.train:  # weight inversely to the log2(L) bin's candidate count
+                _, bi, cnt = np.unique(
+                    np.floor(np.log2(L)).astype(np.int64),
+                    return_inverse=True,
+                    return_counts=True,
+                )
+                wb = 1.0 / cnt
+                wb = np.minimum(wb, L_WEIGHT_CAP * np.median(wb))
+                prob = wb[bi] / wb[bi].sum()
+            keep = np.sort(rng.choice(len(g), K, replace=False, p=prob))
             g, seg_start, seg_len, L, h = (a[keep] for a in (g, seg_start, seg_len, L, h))
         n_real = len(g)
         weight = np.zeros(K, dtype=np.float32)
