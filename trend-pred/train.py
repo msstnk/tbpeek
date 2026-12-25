@@ -1267,6 +1267,13 @@ def combined_loss_packed(
     loss_trend = _masked_l1(trend, trend_target, valid64)
     total = total + trend_weight * loss_trend
 
+    # residual diagnostics (no gradient): mean |r| and ||r|| / ||trend - mean(trend)||
+    with torch.no_grad():
+        res = _residual.detach()
+        res_abs = _wmean(res.abs().mean(dim=-1), valid64)
+        tc = trend.detach() - trend.detach().mean(dim=-1, keepdim=True)
+        res_ratio = _wmean(res.norm(dim=-1) / tc.norm(dim=-1).clamp(min=1e-8), valid64)
+
     # has: valid-row counts per term [16-level, 64-level, envelope, sigma points]; each
     # term above is a mean over exactly these rows, so evaluate weights by them
     has = torch.stack([valid16.sum(), valid64.sum(), ev.sum(), wpt.sum()])
@@ -1276,7 +1283,7 @@ def combined_loss_packed(
         d(loss_env),
         (env_lo.detach(), env_hi.detach()) if want_env else None,
     )
-    diag = (d(loss_trend),)
+    diag = (d(loss_trend), res_abs, res_ratio)
     return (total, d(loss0), d(loss16), d(loss_main), diag, aux, has)
 
 
@@ -1304,7 +1311,8 @@ def evaluate(
     mae16 / mae64 are the head MAEs at the 16 and 64 levels
     (floats or None). env is (mean L_sigma16, mean L_env, point
     inclusion rate, mean envelope width in frame units) or None
-    (inclusion / width from _env_inclusion). diag is (loss_trend,) averaged over the
+    (inclusion / width from _env_inclusion). diag is (loss_trend, mean |residual|,
+    ||residual|| / ||trend - mean(trend)||) averaged over the
     batches that had
     valid 64-level samples, or None.
     """
@@ -1312,7 +1320,7 @@ def evaluate(
     head.eval()
     z = lambda: torch.zeros((), dtype=torch.float64, device=device)
     nll_sum = mae16_sum = mae64_sum = s16_sum = env_sum = z()
-    diag_sum = [z()]
+    diag_sum = [z(), z(), z()]
     has_sum = torch.zeros(4, dtype=torch.float64, device=device)
     pt = torch.zeros(4, dtype=torch.float64, device=device)  # hit, n, width, n_w
     nb = 0
@@ -1350,7 +1358,8 @@ def evaluate(
         s16_sum = s16_sum + aux[0].double() * c[3]
         env_sum = env_sum + aux[1].double() * c[2]
         has_sum += c
-        diag_sum[0] = diag_sum[0] + diag[0].double() * c[1]
+        for i in range(3):
+            diag_sum[i] = diag_sum[i] + diag[i].double() * c[1]
         pt += torch.stack(_env_inclusion(
             batch,
             device,
@@ -1377,7 +1386,7 @@ def evaluate(
     *vals, wnb, pt_hit, pt_n, w_sum, w_n = vals
     if wnb == 0:
         raise ValueError("Validation produced no real positions (empty val set).")
-    nll, m16, m64, s16, env, d2, n16, n64, nev, nraw = vals
+    nll, m16, m64, s16, env, d2, rabs, rrat, n16, n64, nev, nraw = vals
     # rebuild the total from exactly pooled terms (each averaged over its own
     # valid rows), mirroring combined_loss_packed
     r = lambda x, n: x / n if n else 0.0
@@ -1389,7 +1398,7 @@ def evaluate(
         + env_weight * r(env, nev)
         + trend_weight * r(d2, n64)
     )
-    diag_avg = (d2 / n64,) if n64 else None
+    diag_avg = (d2 / n64, rabs / n64, rrat / n64) if n64 else None
     return (
         tot,
         nll / wnb,
@@ -1664,8 +1673,11 @@ def train(args: argparse.Namespace) -> None:
             f"incl {_fmt(e2)} | width {_fmtw(e3)}",
         ]
 
-        trend_s = f"{val_diag[0]:.4f}" if val_diag is not None else "n/a"
-        lines.append(f"  trend: {trend_s}    LR: {scheduler.get_last_lr()[0]:.6f}")
+        td = val_diag if val_diag is not None else (None, None, None)
+        lines.append(
+            f"  trend: {_fmt(td[0])}  |res|: {_fmtw(td[1])}  "
+            f"|res|/|trend-mean|: {_fmt(td[2])}    LR: {scheduler.get_last_lr()[0]:.6f}"
+        )
         logger.info("\n".join(lines))
 
         if args.patience > 0 and patience_counter >= args.patience:
@@ -1729,7 +1741,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--min-points-per-chunk",
         type=int,
-        default=2,
+        default=1,
         help="A level is supervised only when the horizon gives each of "
         "its chunks at least this many points",
     )

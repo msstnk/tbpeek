@@ -391,12 +391,13 @@ class TrendHead(nn.Module):
         self.res_in_pt = nn.Linear(3 + n_pos, hidden_dim, bias=False)
         self.res_norm = RMSNorm(hidden_dim)
         self.res_swiglu = SwiGLU(hidden_dim, hidden_dim * 2, dropout=0.0)
+        # light conv along the 64-point axis (mixes neighbouring points)
+        self.res_conv = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=5, padding=2)
         self.res_out = nn.Linear(hidden_dim, 1, bias=True)
-        # Zero-init so an untrained head's residual is 0 (the curve
-        # is then the anchored trend alone).
-        with torch.no_grad():
-            self.res_out.weight.zero_()
-            self.res_out.bias.zero_()
+        # Near-zero init: the untrained residual is ~0 (the curve is the
+        # anchored trend), yet gradients reach the residual path from step 1.
+        nn.init.normal_(self.res_out.weight, std=1e-3)
+        nn.init.zeros_(self.res_out.bias)
 
     def forward(
         self,
@@ -450,6 +451,7 @@ class TrendHead(nn.Module):
         const = torch.cat([latent, tail], dim=-1)  # [B, latent_dim + TAIL_LEN]
         h = self.res_in_shared(const).unsqueeze(1) + self.res_in_pt(pt_feats)
         h = self.res_swiglu(self.res_norm(h))
+        h = F.silu(self.res_conv(h.transpose(1, 2))).transpose(1, 2)
         r = self.res_out(h).squeeze(-1)  # [B, 64]
         r = r.view(bsz, self.NUM_CHUNKS, self.CHUNK_LEN)
         r = r - r.mean(dim=-1, keepdim=True)

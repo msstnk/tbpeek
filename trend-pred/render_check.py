@@ -190,8 +190,8 @@ def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool):
     hvals = {o.name: v for o, v in zip(head.get_outputs(), hres)}
     hv = np.asarray(hvals["values"], dtype=np.float64).reshape(-1)
     head_vals = mean + scale * (tail_ref + hv)
-    if horizon < 128:
-        # the 64-point level is never supervised below h = 128 (see
+    if horizon < 64:
+        # the 64-point level is never supervised below h = 64 (see
         # build_packed_batch level_valid): fall back to the chunk levels
         head_vals = np.repeat(levels, 64 // CHUNKS)
 
