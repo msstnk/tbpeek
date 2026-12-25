@@ -1357,6 +1357,7 @@ def evaluate(
     nb = 0
     wnb = z()  # total real-position weight (loss0/total are weighted by it)
     for batch in loader:
+        torch.compiler.cudagraph_mark_step_begin()  # reduce-overhead: new graph step
         if limit_steps > 0 and nb >= limit_steps:
             break
         nb += 1
@@ -1633,6 +1634,7 @@ def train(args: argparse.Namespace) -> None:
         head.train()
         running_loss = torch.zeros((), device=device)
         for step, batch in enumerate(train_loader, start=1):
+            torch.compiler.cudagraph_mark_step_begin()  # reduce-overhead: new graph step
             optimizer.zero_grad(set_to_none=True)
             d_inputs, d_targets = build_packed_batch(batch, device, **batch_cfg)
             loss, *_ = combined_loss_packed(
