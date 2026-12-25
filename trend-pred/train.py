@@ -1995,9 +1995,9 @@ def train(args: argparse.Namespace) -> None:
                 zip(("s1", "s3", "s9"), val_diag[3])
             ):
                 ratio = rp / rt if rt > 0 else 0.0
-                head = "  rough  " if i == 0 else "         "
+                lead = "  rough  " if i == 0 else "         "
                 lines.append(
-                    f"{head}{name}: {ratio:.2f} (pred {rp:.4f} / tgt {rt:.4f})"
+                    f"{lead}{name}: {ratio:.2f} (pred {rp:.4f} / tgt {rt:.4f})"
                 )
             lines.append(
                 f"  shape s1: {val_diag[0]:.4f}  s3: {val_diag[1]:.4f}    "
