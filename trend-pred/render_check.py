@@ -108,15 +108,19 @@ def load_series(data_dir: Path) -> tuple[list[tuple[Path, str, np.ndarray]], int
     return out, skipped
 
 
-def build_input(prefix: np.ndarray, horizon: int):
+def build_input(prefix: np.ndarray, horizon: int, enc_has_lsr: bool = True):
     """Encoder feeds for one prefix. Returns (feeds, norm, mean,
     scale) where norm / mean / scale are the ORIGIN frame
     (full-prefix mean, scale of the last min(L, 512) points) used for
     the tail reference, the head tail and the restore; the value
-    channel itself is built from the per-patch causal frame."""
+    channel itself is built from the per-patch causal frame.
+    Encoders exported before the log_scale_ratio input existed take
+    the full-prefix scale as the origin scale and no ratio feed."""
     n = len(prefix)
     mean = float(np.mean(prefix))
     scale, scale_global = origin_scale(prefix)
+    if not enc_has_lsr:
+        scale = scale_global
     norm = np.clip((prefix.astype(np.float64) - mean) / scale, -10.0, 10.0)
     means, patch_scales = causal_patch_frames(prefix, PATCH)
     base = _apply_patch_frames(prefix, means, patch_scales, PATCH)
@@ -137,12 +141,15 @@ def build_input(prefix: np.ndarray, horizon: int):
         "last_idx": np.array([num_patches - 1], dtype=np.int64),
         "in_steps": np.array([n], dtype=np.float32),
         "horizon_steps": np.array([horizon], dtype=np.float32),
-        "log_scale_ratio": np.array([math.log(scale / scale_global)], dtype=np.float32),
     }
+    if enc_has_lsr:
+        feeds["log_scale_ratio"] = np.array(
+            [math.log(scale / scale_global)], dtype=np.float32
+        )
     return feeds, norm, mean, scale
 
 
-def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool):
+def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool, enc_has_lsr: bool = True):
     total = len(series)
     window = series[-MAX_WINDOW:] if total > MAX_WINDOW else series
     wsplit = max(1, int(len(window) * 0.8))
@@ -154,7 +161,7 @@ def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool):
     # the last patch is full (the plotted prefix stays untrimmed).
     model_prefix = prefix[len(prefix) % PATCH :] if len(prefix) >= PATCH else prefix
     n = len(model_prefix)
-    feeds, norm, mean, scale = build_input(model_prefix, horizon)
+    feeds, norm, mean, scale = build_input(model_prefix, horizon, enc_has_lsr)
     res = enc.run(None, feeds)
     vals = {o.name: v for o, v in zip(enc.get_outputs(), res)}
     mu = np.asarray(vals["mu"], dtype=np.float64).reshape(-1)
@@ -283,6 +290,7 @@ def main() -> None:
     enc = ort.InferenceSession(args.encoder, providers=["CPUExecutionProvider"])
     head = ort.InferenceSession(args.head, providers=["CPUExecutionProvider"])
     head_has_tail = any(i.name == "tail" for i in head.get_inputs())
+    enc_has_lsr = any(i.name == "log_scale_ratio" for i in enc.get_inputs())
     print(f"encoder inputs: {[i.name for i in enc.get_inputs()]}")
 
     data_dir = resolve_dir(args.data_dir, ROOT / "samples", project_relative=True)
@@ -301,7 +309,7 @@ def main() -> None:
 
     used_names: dict[str, int] = {}
     for ef, tag, series in series_list:
-        r = run_forecast(enc, head, series, head_has_tail)
+        r = run_forecast(enc, head, series, head_has_tail, enc_has_lsr)
         split, horizon = r["split"], r["horizon"]
         prefix, future = r["prefix"], r["future"]
         length = r["total"]
