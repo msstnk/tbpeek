@@ -560,7 +560,7 @@ class TrendHead(nn.Module):
                 self.pos_feat.unsqueeze(0).expand(bsz, self.NUM_POINTS, -1),
             ],
             dim=-1,
-        )  # [B, 64, 6]
+        )  # [B, 64, 7]
         const = torch.cat([latent, tail], dim=-1)  # [B, latent_dim + TAIL_LEN]
         h = self.res_in_shared(const).unsqueeze(1) + self.res_in_pt(pt_feats)
         h = self.res_swiglu(self.res_norm(h))
