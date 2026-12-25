@@ -13,10 +13,10 @@ samples.
 The inference protocol replicates the training pipeline in train.py and
 the deployed tbpeek frontend:
 
-- the evaluation window is the last min(n, 12800) points of the
+- the evaluation window is the last min(n, 10240) points of the
   series, mirroring the tbpeek construction; within the window the
-  split is 80/20, so the input (prefix) is at most 10240 points and
-  the horizon is 25% of the input points (at most 2560).
+  split is 80/20, so the input (prefix) is at most 8192 points and
+  the horizon is 25% of the input points (at most 2048).
 - instance norm: the encoder value channel carries the per-patch
   causal frame of the prefix (patch j normalized by the mean and
   the p90 - p10 scale -- fallbacks: pop std, then 1.0 -- of the
@@ -24,9 +24,9 @@ the deployed tbpeek frontend:
   the restore below use the origin frame: the full-prefix mean /
   scale (the last patch's frame), norm = clip((v - mean) / scale,
   -10, 10).
-- encoder input x: [1, 400, 32, 2] patch-major; channels per point are
+- encoder input x: [1, 256, 32, 2] patch-major; channels per point are
   [value, clip(diff of value, -10, 10) with diff[0] = 0];
-  zero padding. mask [1, 400] bool for patches < ceil(n / 32);
+  zero padding. mask [1, 256] bool for patches < ceil(n / 32);
   last_idx = num_patches - 1; in_steps = float32(n);
   horizon_steps = float32(horizon).
 - the encoder declares exactly the inputs x / mask / last_idx /
@@ -65,9 +65,9 @@ from pathlib import Path
 import numpy as np
 
 PATCH = 32
-MAX_PATCHES = 400
+MAX_PATCHES = 256
 CHUNKS = 4
-MAX_WINDOW = 12800  # evaluation window (last points); 80% = the 10240 input cap
+MAX_WINDOW = 10240  # evaluation window (last points); 80% = the 8192 input cap
 BAND_K = 2.0
 MIN_LENGTH = 20
 

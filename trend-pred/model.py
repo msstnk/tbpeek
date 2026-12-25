@@ -124,7 +124,7 @@ class TrendPredictor(nn.Module):
         self,
         patch_size: int = 32,
         in_channels: int = 2,  # [value, value diff]
-        max_patches: int = 400,
+        max_patches: int = 256,
         d_model: int = 128,
         n_heads: int = 8,
         n_layers: int = 5,

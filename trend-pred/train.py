@@ -1052,7 +1052,7 @@ class TFEventsDenseDataset(Dataset):
         self,
         series_list: list[np.ndarray],
         patch_size: int = 32,
-        max_patches: int = 400,
+        max_patches: int = 256,
         num_chunks: int = 4,
         min_horizon_ratio: float = 0.05,
         max_horizon_ratio: float = 0.50,
@@ -1910,7 +1910,7 @@ def parse_args() -> argparse.Namespace:
         help="Weight of the width-3 roughness matching term (same "
         "statistic after a 3-tap moving-average smoothing). 0 disables it",
     )
-    parser.add_argument("--max-patches", type=int, default=400)
+    parser.add_argument("--max-patches", type=int, default=256)
     parser.add_argument(
         "--num-chunks",
         type=int,
