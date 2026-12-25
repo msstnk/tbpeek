@@ -98,32 +98,39 @@ class TransformerBlock(nn.Module):
 
 
 class PredictionHead(nn.Module):
-    """(mu, sigma, rho) prediction head using RMSNorm -> SwiGLU -> Linear(bias=True).
+    """(mu, sigma, env_lo, env_hi) prediction head using RMSNorm -> SwiGLU -> Linear(bias=True).
 
-    sigma is the Laplace scale of the chunk-mean deltas; rho is the
-    per-chunk Laplace scale of the actual points around the head curve.
+    mu is the per-chunk mean delta. sigma has 16 entries: the Laplace
+    scale of each 16-way sub-chunk level around its parent chunk's
+    level. env_lo / env_hi are the per-chunk envelope of the future
+    raw points, as levels relative to tailRef (same frame as
+    cumsum(mu)); raw linear outputs, no activation.
     """
+
+    N_SIGMA = 16
 
     def __init__(self, d_model: int, num_chunks: int) -> None:
         super().__init__()
+        self.num_chunks = num_chunks
         self.norm = RMSNorm(d_model)
         self.swiglu = SwiGLU(d_model, d_model * 2, dropout=0.0)
-        self.proj = nn.Linear(d_model, 3 * num_chunks, bias=True)
+        self.proj = nn.Linear(d_model, num_chunks + self.N_SIGMA + 2 * num_chunks, bias=True)
 
-        # Initialize bias so initial sigma is ~1.0 to prevent NLL gradient explosion early in training
         with torch.no_grad():
-            self.proj.bias[:num_chunks].zero_()
-            self.proj.bias[num_chunks:].fill_(0.5413)  # sigma and rho: softplus(0.5413) ~= 1.0
+            b = self.proj.bias
+            b.zero_()
+            # softplus(0.5413) ~= 1.0 keeps early NLL gradients small
+            b[num_chunks : num_chunks + self.N_SIGMA].fill_(0.5413)
+            b[num_chunks + self.N_SIGMA : 2 * num_chunks + self.N_SIGMA].fill_(-1.0)
+            b[2 * num_chunks + self.N_SIGMA :].fill_(1.0)
 
     def forward(
         self, h_last: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.swiglu(self.norm(h_last))
-        out = self.proj(x)
-        mu, raw_sigma, raw_rho = out.chunk(3, dim=-1)
-        sigma = F.softplus(raw_sigma) + 1e-6
-        rho = F.softplus(raw_rho) + 1e-6
-        return mu, sigma, rho
+        nc = self.num_chunks
+        mu, raw_sigma, env_lo, env_hi = self.proj(x).split([nc, self.N_SIGMA, nc, nc], dim=-1)
+        return mu, F.softplus(raw_sigma) + 1e-6, env_lo, env_hi
 
 
 class TrendPredictor(nn.Module):
@@ -193,7 +200,7 @@ class TrendPredictor(nn.Module):
         last_idx: torch.Tensor,
         in_steps: torch.Tensor,
         horizon_steps: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, ...]:
         """
         Args:
             x: [B, S, patch_size, 2] (float32: [value, value diff],
@@ -204,10 +211,11 @@ class TrendPredictor(nn.Module):
             in_steps: [B] (float32, exact number of valid input steps)
             horizon_steps: [B] (float32, target prediction horizon in steps)
         Returns:
-            (mu, sigma, rho, latent): mu [B, num_chunks] per-chunk mean
-            deltas, sigma [B, num_chunks] Laplace scales of those deltas,
-            rho [B, num_chunks] Laplace scales of the actual points around
-            the head curve; latent [B, d_model] is the conditioned last-patch
+            (mu, sigma, env_lo, env_hi, latent): mu [B, num_chunks]
+            per-chunk mean deltas, sigma [B, 16] Laplace scales of the
+            16 sub-chunk levels around their parent chunk level, env_lo /
+            env_hi [B, num_chunks] min / max of the future points per
+            chunk (tailRef-relative levels); latent [B, d_model] is the conditioned last-patch
             representation, exported so a separate refiner model can
             progressively double the prediction resolution.
         """
@@ -222,13 +230,15 @@ class TrendPredictor(nn.Module):
         cond = torch.stack([log_in, log_horizon], dim=-1)  # [B, 2]
         h_last = h_last + self.cond_proj(cond)
 
-        mu, sigma, rho = self.head(h_last)
-        return mu, sigma, rho, h_last
+        mu, sigma, env_lo, env_hi = self.head(h_last)
+        return mu, sigma, env_lo, env_hi, h_last
 
     def encode_all(
         self,
         x: torch.Tensor,
         mask: torch.Tensor,
+        seg_id: torch.Tensor | None = None,
+        pos_in_seg: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Trunk forward: patch embedding + transformer blocks.
 
@@ -236,23 +246,46 @@ class TrendPredictor(nn.Module):
         [B, S, d_model], before the conditioning projection and
         the prediction head. forward() reads a single position
         (last_idx) out of this; dense (all-position) training reads
-        every position. The computation is exactly the one
-        forward() performed inline, so forward() is unchanged.
+        every position. With seg_id / pos_in_seg None the
+        computation is exactly the one forward() performed inline.
+
+        Packed rows (seg_id [B, S] int, -1 = no segment; pos_in_seg
+        [B, S] segment-local patch index): several series share a
+        row, and each behaves as if it were alone -- attention is
+        restricted to the same segment, the position embedding is
+        indexed by the segment-local position, and the causal front
+        conv does not read taps from another segment (patch
+        boundaries are segment boundaries, so the tap mask is
+        constant over a patch except right after a boundary).
         """
         bsz, seq_len, patch_size, channels = x.shape
 
         x_seq = x.reshape(bsz, seq_len * patch_size, channels).transpose(1, 2)
-        x_seq = F.pad(x_seq, (self.conv_kernel_size - 1, 0))
-        x_seq = self.front_conv(x_seq)
+        k = self.conv_kernel_size
+        x_seq = F.pad(x_seq, (k - 1, 0))
+        if seg_id is None:
+            x_seq = self.front_conv(x_seq)
+            pos = self.pos_embed[:, :seq_len, :]
+        else:
+            sp = seg_id.repeat_interleave(patch_size, dim=1)  # [B, T]
+            spw = F.pad(sp, (k - 1, 0), value=-2).unfold(1, k, 1)  # [B, T, k]
+            same = (spw == sp.unsqueeze(-1)) & (sp >= 0).unsqueeze(-1)
+            win = x_seq.unfold(2, k, 1)  # [B, C, T, k]
+            w = self.front_conv.weight.squeeze(1)  # [C, k]
+            x_seq = (win * same.unsqueeze(1) * w[None, :, None, :]).sum(-1)
+            x_seq = x_seq + self.front_conv.bias[None, :, None]
+            pos = self.pos_embed[0][pos_in_seg]
         x_patched = x_seq.transpose(1, 2).reshape(bsz, seq_len, patch_size * channels)
 
-        h = self.patch_embed(x_patched) + self.pos_embed[:, :seq_len, :]
+        h = self.patch_embed(x_patched) + pos
 
         h = self.embed_dropout(h)
 
         causal = self.causal_mask[:, :, :seq_len, :seq_len]
         eye = self.eye_mask[:, :, :seq_len, :seq_len]
         key_mask = mask.unsqueeze(1).unsqueeze(2)
+        if seg_id is not None:
+            key_mask = key_mask & (seg_id.unsqueeze(2) == seg_id.unsqueeze(1)).unsqueeze(1)
         attn_mask = (causal & key_mask) | eye
 
         for block in self.blocks:
@@ -545,7 +578,8 @@ def export_onnx(
         "horizon_steps": {0: "batch_size"},
         "mu": {0: "batch_size"},
         "sigma": {0: "batch_size"},
-        "rho": {0: "batch_size"},
+        "env_lo": {0: "batch_size"},
+        "env_hi": {0: "batch_size"},
         "latent": {0: "batch_size"},
     }
     if not fixed_seq_len:
@@ -566,7 +600,7 @@ def export_onnx(
         opset_version=17,
         do_constant_folding=True,
         input_names=["x", "mask", "last_idx", "in_steps", "horizon_steps"],
-        output_names=["mu", "sigma", "rho", "latent"],
+        output_names=["mu", "sigma", "env_lo", "env_hi", "latent"],
         dynamic_axes=dynamic_axes,
         dynamo=False,
     )
