@@ -16,6 +16,13 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+import os
+
+# Triton 3.9 warns when TRITON_DEFAULT_FP_FUSION is unset; pin the
+# current behavior (fusion enabled) so the warning does not fire.
+# Must be set before torch/triton is imported.
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+
 import argparse
 import json
 import random
