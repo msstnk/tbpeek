@@ -24,8 +24,8 @@ the deployed tbpeek frontend:
   the restore below use the origin frame: the full-prefix mean /
   scale (the last patch's frame), norm = clip((v - mean) / scale,
   -10, 10).
-- encoder input x: [1, 400, 32, 3] patch-major; channels per point are
-  [value, clip(diff of value, -10, 10) with diff[0] = 0, is_valid = 1];
+- encoder input x: [1, 400, 32, 2] patch-major; channels per point are
+  [value, clip(diff of value, -10, 10) with diff[0] = 0];
   zero padding. mask [1, 400] bool for patches < ceil(n / 32);
   last_idx = num_patches - 1; in_steps = float32(n);
   horizon_steps = float32(horizon).
@@ -151,13 +151,12 @@ def build_input(prefix: np.ndarray, horizon: int):
     scale = instance_norm_scale(prefix)
     norm = np.clip((prefix.astype(np.float64) - mean) / scale, -10.0, 10.0)
     base = causal_patch_normalize(prefix, PATCH)
-    x = np.zeros((MAX_PATCHES * PATCH, 3), dtype=np.float32)
+    x = np.zeros((MAX_PATCHES * PATCH, 2), dtype=np.float32)
     diffs = np.zeros(n, dtype=np.float64)
     diffs[1:] = base[1:] - base[:-1]
     x[:n, 0] = base.astype(np.float32)
     x[:n, 1] = np.clip(diffs, -10.0, 10.0).astype(np.float32)
-    x[:n, 2] = 1.0
-    x = x.reshape(1, MAX_PATCHES, PATCH, 3)
+    x = x.reshape(1, MAX_PATCHES, PATCH, 2)
     num_patches = math.ceil(n / PATCH)
     mask = np.zeros((1, MAX_PATCHES), dtype=np.bool_)
     mask[0, :num_patches] = True

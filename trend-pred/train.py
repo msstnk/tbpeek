@@ -1310,8 +1310,8 @@ def build_dense_batch(raw, device, patch_size, max_patches, num_chunks,
     w = torch.where(in_prefix, w, torch.zeros((), dtype=w.dtype, device=device))
     prev = torch.cat([w[:, :1], w[:, :-1]], dim=1)
     diff = torch.where(in_prefix, _clip10(w - prev), torch.zeros_like(w))
-    x = torch.stack([w, diff, in_prefix.to(w.dtype)], dim=-1)
-    x = x.reshape(bsz, P, ps, 3).float()
+    x = torch.stack([w, diff], dim=-1)
+    x = x.reshape(bsz, P, ps, 2).float()
     pos = torch.arange(P, device=device)
     mask = pos[None, :] < n_pos[:, None]
     last_idx = n_pos - 1
@@ -1683,7 +1683,7 @@ def train(args: argparse.Namespace) -> None:
     )
     model = TrendPredictor(
         patch_size=args.patch_size,
-        in_channels=3,
+        in_channels=2,
         max_patches=args.max_patches,
         d_model=128,
         n_heads=8,

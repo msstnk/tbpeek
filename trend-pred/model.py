@@ -123,7 +123,7 @@ class TrendPredictor(nn.Module):
     def __init__(
         self,
         patch_size: int = 32,
-        in_channels: int = 3,  # [value, value diff, is_valid]
+        in_channels: int = 2,  # [value, value diff]
         max_patches: int = 400,
         d_model: int = 128,
         n_heads: int = 8,
@@ -189,8 +189,8 @@ class TrendPredictor(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
-            x: [B, S, patch_size, 3] (float32: [value, value diff,
-                is_valid], the per-patch causal frame of the
+            x: [B, S, patch_size, 2] (float32: [value, value diff],
+                the per-patch causal frame of the
                 instance-normalized prefix)
             mask: [B, S] (bool, True=valid patch)
             last_idx: [B] (int64, index of last valid patch)
