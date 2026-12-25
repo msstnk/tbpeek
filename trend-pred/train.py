@@ -1273,7 +1273,7 @@ def combined_loss_packed(
     center16 = torch.cumsum(mu_sel, dim=-1).repeat_interleave(
         y16f.shape[-1] // mu_sel.shape[-1], dim=-1
     )
-    s16 = torch.clamp(sigma, min=0.05)
+    s16 = sigma
     nll16 = torch.log(2.0 * s16) + (y16f - center16).abs() / s16
     loss_sigma16 = _wmean(nll16.mean(dim=-1), valid16)
     total = total + sigma16_weight * loss_sigma16

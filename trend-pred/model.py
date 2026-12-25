@@ -132,7 +132,7 @@ class PredictionHead(nn.Module):
         x = self.swiglu(self.norm(h_last))
         nc = self.num_chunks
         mu, raw_sigma, env_lo, raw_w = self.proj(x).split([nc, self.N_SIGMA, nc, nc], dim=-1)
-        return mu, F.softplus(raw_sigma) + 1e-6, env_lo, env_lo + F.softplus(raw_w)
+        return mu, F.softplus(raw_sigma) + 0.05, env_lo, env_lo + F.softplus(raw_w)
 
 
 class TrendPredictor(nn.Module):
