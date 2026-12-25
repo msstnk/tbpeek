@@ -1843,8 +1843,11 @@ def train(args: argparse.Namespace) -> None:
     # what gets compiled; export uses forward, which is unaffected.
     head_run = head
     if not args.no_compile:
-        model.encode_all = torch.compile(model.encode_all, dynamic=True)
-        head_run = torch.compile(head, dynamic=True)
+        # Shapes are fixed by construction (packed batches), so CUDA
+        # graphs apply; a shape change fails loudly instead of
+        # silently recompiling.
+        model.encode_all = torch.compile(model.encode_all, mode="reduce-overhead")
+        head_run = torch.compile(head, mode="reduce-overhead")
     # Least-squares projection of a 64-point target onto the head's
     # cosine basis, precomputed once for the trend loss.
     phi_pinv = torch.linalg.pinv(head.phi.detach().float()).to(device)
@@ -2004,6 +2007,7 @@ def train(args: argparse.Namespace) -> None:
         pt_path,
         head_pt_path,
     )
+    optimizer.zero_grad(set_to_none=True)  # grads are CUDA-graph outputs
     model.__dict__.pop("encode_all", None)  # drop the compiled override
     model.load_state_dict(torch.load(pt_path, map_location="cpu", weights_only=True))
     head.load_state_dict(
