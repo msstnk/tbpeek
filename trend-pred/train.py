@@ -581,6 +581,9 @@ def causal_patch_normalize(values: np.ndarray, patch_size: int) -> np.ndarray:
 # least one patch (32 points) long are valid.
 NUM_CHUNKS = 4  # TrendHead / 16- and 64-level targets assume 4 chunks
 DENSE_HORIZON_RATIO = 0.25
+# train horizon ratio r = h / L: this value with prob. 0.5, else log-uniform
+# in [R_LO, R_HI]; h <= R_HI * T bounds the future buffers of a batch
+R_LO, R_HI = 0.05, 0.50
 SIGMA_PTS = 64  # max raw points per sub-chunk in the sigma NLL
 DENSE_MIN_IN_LEN = 32
 
@@ -606,8 +609,9 @@ class PackedDataset(Dataset):
     Its encoder patches are the span // patch_size full patches;
     the points after them (the last partial patch) are only the
     future of the targets. Positions p of a segment satisfy the
-    deployment rule (prefix 32(p+1) >= 32, horizon round(0.25 L),
-    L + h <= span, h >= num_chunks); a segment with none gets the
+    deployment rule (prefix 32(p+1) >= 32, horizon r * L with r drawn
+    per position in training / 0.25 in validation, L + h <= span,
+    h >= num_chunks); a segment with none gets the
     clipped-horizon fallback at its deepest position that fits.
 
     Batch fields (numpy, converted by the DataLoader): pts [R, T]
@@ -758,14 +762,26 @@ class PackedDataset(Dataset):
             items.append((s, r, c0, *self._draw(s, rng), ramp))
         return self._assemble(items, rng)
 
-    def _positions(self, span_len: int) -> tuple[np.ndarray, np.ndarray]:
-        """Segment-local supervised positions p and their horizons h."""
+    def _positions(self, span_len: int, rng) -> tuple[np.ndarray, np.ndarray]:
+        """Segment-local supervised positions p and their horizons h.
+        Training draws r = h / L per position (0.25 w.p. 0.5, else
+        log-uniform in [R_LO, R_HI]) and clips h to the span; validation
+        is r = 0.25 with no clipping (deterministic, full coverage)."""
         ps, nc = self.patch_size, self.num_chunks
         n_pos = span_len // ps
         p = np.arange(n_pos)
         L = ps * (p + 1)
-        h = np.round(DENSE_HORIZON_RATIO * L).astype(np.int64)
-        ok = (L + h <= span_len) & (h >= nc)
+        if self.train:
+            r = np.where(
+                rng.random(n_pos) < 0.5,
+                DENSE_HORIZON_RATIO,
+                np.exp(rng.uniform(np.log(R_LO), np.log(R_HI), n_pos)),
+            )
+            h = np.minimum(np.round(r * L).astype(np.int64), span_len - L)
+            ok = h >= nc  # a clip below the lower bound drops the position
+        else:
+            h = np.round(DENSE_HORIZON_RATIO * L).astype(np.int64)
+            ok = (L + h <= span_len) & (h >= nc)
         if ok.any():
             return p[ok], h[ok]
         fits = np.nonzero(L + nc <= span_len)[0]
@@ -802,7 +818,7 @@ class PackedDataset(Dataset):
             scales[r, c0 : c0 + n_pos] = sc
             seg_id[r, c0 : c0 + n_pos] = j
             pos_in_seg[r, c0 : c0 + n_pos] = np.arange(n_pos)
-            p, h = self._positions(span_len)
+            p, h = self._positions(span_len, rng)
             per_seg.append((r, c0, span_len, p, h))
         # list every segment's positions; if more than K, keep a uniform
         # random K (rng is per-step deterministic, so val stays fixed) rather
@@ -936,7 +952,7 @@ def build_packed_batch(
     pts_flat = pts.reshape(-1)
     mean_g = means.reshape(-1)[g]
     scale_g = scales.reshape(-1)[g]
-    h_max = int(round(DENSE_HORIZON_RATIO * T))
+    h_max = int(round(R_HI * T))
     k_max = max(1, h_max // (nc * 2))
     t_f = torch.arange(h_max, device=device)
     t_k = torch.arange(k_max, device=device)
@@ -1045,7 +1061,7 @@ def _env_inclusion(
     scale_g = b["scales"].reshape(-1)[g]
     env_lo, env_hi = env_pred
     env_valid, weight = targets[10], targets[11]
-    h_max = int(round(DENSE_HORIZON_RATIO * T))
+    h_max = int(round(R_HI * T))
     k_max = max(1, h_max // (nc * 2))
     t_f = torch.arange(h_max, device=device)
     t_k = torch.arange(k_max, device=device)
