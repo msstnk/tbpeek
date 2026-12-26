@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Download the open learning-curve datasets into data/open/.
+"""Download the open learning-curve datasets into data/curve_datasets/.
 
-Sources (see open_data.md for details and licences):
+Sources (see curve_datasets.md for details and licences):
   hudson      Hugging Face dataset ASASLab/hudson-esplanade-tensorboard
               (native tfevents, 47 runs)
   pd1         Google Research PD1 tarball (JSONL trial results)
   lcbench     LCBench data_2k_lw.zip from figshare (article 11662422)
-  nasbench201 NAS-Bench-201 v1.0 benchmark .pth via the figshare
-              private link published in the naszilla README
-  taskset     TaskSet npz files from the public GCS bucket
-              gs://task_set_data/task_set_data/ (bounded subset)
+  nasbench201 NAS-Bench-201 v1.0 benchmark .pth via a Google
+              Drive mirror (sha256 pinned in datasets/convert.py)
+  taskset     CFBO's preprocessed TaskSet subset (data.zip on
+              Google Drive)
 
-Usage: .venv/bin/python download_open_data.py [source ...]
+Usage: .venv/bin/python datasets/download.py [source ...]
 With no arguments all sources are downloaded. Existing complete
 files are skipped; partial big files are resumed with curl -C -.
 """
@@ -27,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent / "data" / "open"
+ROOT = Path(__file__).resolve().parents[1] / "data" / "curve_datasets"
 
 
 def log(msg: str) -> None:
@@ -116,52 +116,30 @@ def lcbench() -> None:
 def nasbench201() -> None:
     raw = ROOT / "nasbench201" / "raw"
     curl(
-        "https://ndownloader.figshare.com/files/25506206"
-        "?private_link=7d47bf57803227af4909",
+        # Google Drive mirror (confirm=t skips the large-file virus-scan page)
+        "https://drive.usercontent.google.com/download"
+        "?id=1SKW0Cu0u8-gb18zDpaAGi0f74UdXeGKs&export=download&confirm=t",
         raw / "NAS-Bench-201-v1_0-e61699.pth",
         min_size=2_000_000_000,
     )
     log("nasbench201 complete")
 
 
-def taskset(max_bytes: int = 1_500_000_000) -> None:
-    out = ROOT / "taskset" / "raw"
-    out.mkdir(parents=True, exist_ok=True)
-    items = []
-    page_token = ""
-    while True:
-        url = (
-            "https://storage.googleapis.com/storage/v1/b/task_set_data/o"
-            "?prefix=task_set_data/&fields=items(name,size),nextPageToken"
-        )
-        if page_token:
-            url += f"&pageToken={page_token}"
-        resp = fetch_json(url)
-        items.extend(resp.get("items", []))
-        page_token = resp.get("nextPageToken", "")
-        if not page_token:
-            break
-    npz = [i for i in items if i["name"].endswith(".npz")]
-    total_all = sum(int(i["size"]) for i in npz)
-    log(f"taskset: {len(npz)} npz files in bucket, {total_all / 1e9:.1f} GB total")
-    got = 0
-    for i in npz:
-        if got >= max_bytes:
-            break
-        dest = out / Path(i["name"]).name
-        size = int(i["size"])
-        if dest.exists() and dest.stat().st_size == size:
-            got += size
-            continue
-        url = "https://storage.googleapis.com/task_set_data/" + i["name"]
-        curl(url, dest, min_size=size)
-        got += size
-        log(f"taskset: cumulative {got / 1e9:.2f} GB")
-    log(f"taskset subset complete: {got} bytes")
+def taskset() -> None:
+    raw = ROOT / "taskset" / "raw"
+    zip_path = raw / "cfbo_data.zip"
+    curl(
+        "https://drive.usercontent.google.com/download"
+        "?id=1SWhf1v6QGFDvYvPxXv7yVZiTfOCD0oAs&export=download&confirm=t",
+        zip_path,
+        min_size=48_660_556,
+    )
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extract("data/taskset_chosen.json", raw / "cfbo")
+    log("taskset complete")
 
 
 def main() -> None:
-    import urllib.parse  # noqa: F401  (used by taskset)
 
     sources = {
         "hudson": hudson,

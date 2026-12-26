@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tbpeak"
+name = "tbpeek"
 version = "1.1.0"
 description = "Mobile-first TensorBoard scalar log viewer"
 readme = "README.md"

@@ -9,8 +9,32 @@ dependencies = [
     "tensorboard",
     "onnx",
     "onnxscript",
+    "onnxruntime",
+    "matplotlib",
+    "numba",
 ]
+
+[tool.uv]
+package = true
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pylint>=4.2.1",
+    "pyright>=1.1.414",
+]
+
+[tool.pylint.messages_control]
+disable = [
+    # formatting / naming / size metrics we accept
+    "C0301", "C0302", "C0103", "R0914", "W0718",
+    "R0902", "R0912", "R0913", "R0915", "R0917",
+    # import order is deliberate (env vars before torch) and lazy imports break the train <-> render_check cycle
+    "C0413", "C0415", "R0401",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/trend_pred"]

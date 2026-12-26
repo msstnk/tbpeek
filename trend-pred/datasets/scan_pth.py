@@ -16,7 +16,7 @@ import sys
 import time
 from collections import Counter
 
-PTH = "data/open/nasbench201/raw/NAS-Bench-201-v1_0-e61699.pth"
+PTH = "data/curve_datasets/nasbench201/raw/NAS-Bench-201-v1_0-e61699.pth"
 
 
 def scan_stream(data: bytes, label: str) -> tuple[int, Counter, Counter, int]:

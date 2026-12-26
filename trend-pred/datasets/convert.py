@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Convert the open learning-curve datasets under data/open/ to
+"""Convert the open learning-curve datasets under data/curve_datasets/ to
 tfevents directories that train.py's loader can read directly.
 
 Layout produced (SummaryWriter dirs, chunked at 4,000 series):
-  data/open/pd1/tfevents/<dataset>_<model>_s<shard>_p<k>/
-  data/open/lcbench/tfevents/<dataset>_p<k>/
-  data/open/nasbench201/tfevents/w<worker>_p<k>/
-  data/open/taskset/tfevents/<family>_p<k>/
+  data/curve_datasets/pd1/tfevents/<dataset>_<model>_s<shard>_p<k>/
+  data/curve_datasets/lcbench/tfevents/<dataset>_p<k>/
+  data/curve_datasets/nasbench201/tfevents/w<worker>_p<k>/
+  data/curve_datasets/taskset/tfevents/<family>_p<k>/
 Hudson needs no conversion: its events files already live under
-data/open/hudson/.
+data/curve_datasets/hudson/.
 
-Series selection (kept deliberately small; see open_data.md):
+Series selection (kept deliberately small; see curve_datasets.md):
   pd1         metrics train/ce_loss, valid/ce_loss, train/error_rate,
               valid/error_rate; steps from the global_step column;
               non-finite points dropped, series kept at >= 20 points.
@@ -19,16 +19,17 @@ Series selection (kept deliberately small; see open_data.md):
               ending in _acc1es or _losses (train/valid/test).
   taskset     CFBO taskset_chosen.json curves (validation loss).
 
-Usage: .venv/bin/python convert_open_data.py [source ...]
+Usage: .venv/bin/python datasets/convert.py [source ...]
 With no arguments, pd1 and lcbench are processed. Each source
 prints progress every chunk and a final series/length summary.
 A stats-only pass over an existing tfevents dir can be run with:
-  .venv/bin/python convert_open_data.py --stats data/open/pd1/tfevents
+  .venv/bin/python datasets/convert.py --stats data/curve_datasets/pd1/tfevents
 """
 
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import math
 import sys
@@ -38,7 +39,7 @@ from pathlib import Path
 import numpy as np
 from torch.utils.tensorboard import SummaryWriter
 
-ROOT = Path(__file__).resolve().parent / "data" / "open"
+ROOT = Path(__file__).resolve().parents[1] / "data" / "curve_datasets"
 MIN_LEN = 20
 CHUNK_SERIES = 4000
 
@@ -246,15 +247,20 @@ NB201_METRIC_SUFFIXES = ("_acc1es", "_losses")
 NB201_SEEDS = (888,)
 
 
+# sha256 of the audited NAS-Bench-201 .pth (2,284,164,798 bytes)
+NB201_SHA256 = "b6ff2736ca5c1c5b0c5304e7bfa1c0ee004c261d5d3a5a5a34b33298efa42886"
+
+
 def convert_nasbench201() -> dict:
     """Extract NAS-Bench-201 learning curves from the .pth.
 
     The file is a legacy torch.save pickle. An opcode-level scan
-    (scan_pth.py) showed its main stream references exactly three
+    (datasets/scan_pth.py) showed its main stream references exactly three
     globals -- numpy.core.multiarray.scalar, numpy.dtype and
-    _codecs.encode -- so it is loaded with an Unpickler whose
-    find_class allowlists exactly those three and refuses
-    everything else. Only the 'full' (200-epoch) regime is used.
+    _codecs.encode -- so, after checking the file's sha256 against the
+    audited one (NB201_SHA256; any other file is refused), it is
+    loaded with an Unpickler whose find_class allowlists exactly
+    those three and refuses everything else. Only the 'full' (200-epoch) regime is used.
     """
     import pickle
 
@@ -274,6 +280,14 @@ def convert_nasbench201() -> dict:
             raise pickle.UnpicklingError(f"persistent load not allowed: {pid!r}")
 
     src = ROOT / "nasbench201" / "raw" / "NAS-Bench-201-v1_0-e61699.pth"
+    # The allowlist above was derived from this exact file (datasets/scan_pth.py);
+    # any other bytes were never audited, so refuse them.
+    h = hashlib.sha256()
+    with open(src, "rb") as f:
+        while chunk := f.read(1 << 24):
+            h.update(chunk)
+    if h.hexdigest() != NB201_SHA256:
+        raise RuntimeError(f"{src}: sha256 {h.hexdigest()} != audited {NB201_SHA256}")
     out_base = ROOT / "nasbench201" / "tfevents"
     with open(src, "rb") as f:
         f.seek(15 + 6 + 116)  # legacy header streams (magic/protocol/sys_info)
@@ -387,13 +401,14 @@ def convert_taskset() -> dict:
 
 
 def stats_for(logdir: Path) -> dict:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from train import load_tfevents_grouped
+    from trend_pred.train import load_tfevents_series
 
-    grouped = load_tfevents_grouped(logdir, min_length=0)
-    lens = [len(s) for series in grouped.values() for s in series]
-    if not lens:
-        return {"files": len(grouped), "series": 0}
+    try:
+        series, ids = load_tfevents_series(logdir, min_length=0)
+    except ValueError:  # loader raises when nothing is found
+        return {"files": 0, "series": 0}
+    grouped = {i[0] for i in ids}  # run dirs
+    lens = [len(s) for s in series]
     a = np.array(lens)
     return {
         "files": len(grouped),

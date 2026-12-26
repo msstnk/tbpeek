@@ -469,7 +469,7 @@ wheels = [
 ]
 
 [[package]]
-name = "tbpeak"
+name = "tbpeek"
 version = "1.1.0"
 source = { editable = "." }
 dependencies = [
