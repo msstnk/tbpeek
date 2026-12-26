@@ -1078,7 +1078,7 @@ def combined_loss_packed(encoder, inputs, targets):
         qd, ud = q.detach(), u.detach()
         med_l1 = ud[..., MEDIAN_IDX].abs().mean(-1)
         sigma = ((qd[..., TAUS.index(0.84)] - qd[..., TAUS.index(0.16)]) / 2).mean(-1)  # (Q84 - Q16) / 2
-        cover = (ud >= 0).float().mean(dim=1)  # [K, NUM_Q]
+        cover = (ud <= 0).float().mean(dim=1)  # [K, NUM_Q]
         stats = torch.cat(
             [
                 torch.stack([med_l1, sigma], dim=-1),
