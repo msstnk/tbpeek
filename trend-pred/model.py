@@ -98,42 +98,44 @@ class TransformerBlock(nn.Module):
         return x
 
 
+# Quantile levels of the output; the median (0.50) is the centre, and
+# the 0.16 / 0.84 pair gives Sigma = (Q84 - Q16) / 2.
+TAUS = (0.02, 0.05, 0.16, 0.30, 0.50, 0.70, 0.84, 0.95, 0.98)
+NUM_Q = len(TAUS)
+MEDIAN_IDX = TAUS.index(0.50)
+
+
 class PredictionHead(nn.Module):
-    """(mu, sigma, env_lo, env_hi) prediction head using RMSNorm -> SwiGLU -> Linear(bias=True).
+    """Quantile head: RMSNorm -> SwiGLU -> Linear(bias=True) -> q [B, chunks, K].
 
-    mu is the per-chunk mean delta. sigma has 16 entries: the Laplace
-    scale of each 16-way sub-chunk level around its parent chunk's
-    level. env_lo / env_hi are the per-chunk envelope of the future
-    raw points, as levels relative to tailRef (same frame as
-    cumsum(mu)). env_lo is a raw linear output; env_hi = env_lo +
-    softplus(raw width), so env_hi >= env_lo by construction.
+    q[:, c, k] is the TAUS[k] quantile of chunk c's future mean level
+    (tailRef-relative). The median is a raw output (the level itself);
+    the other K - 1 raw outputs are gaps, turned into a monotone q by
+    accumulating softplus(gap) outward from the median.
     """
-
-    N_SIGMA = 16  # width of the 16-level targets; TrendPredictor requires num_chunks == 4
 
     def __init__(self, d_model: int, num_chunks: int) -> None:
         super().__init__()
         self.num_chunks = num_chunks
         self.norm = RMSNorm(d_model)
         self.swiglu = SwiGLU(d_model, d_model * 2, dropout=0.0)
-        self.proj = nn.Linear(d_model, num_chunks + self.N_SIGMA + 2 * num_chunks, bias=True)
+        self.proj = nn.Linear(d_model, num_chunks * NUM_Q, bias=True)
 
         with torch.no_grad():
-            b = self.proj.bias
+            b = self.proj.bias.view(num_chunks, NUM_Q)
             b.zero_()
-            # softplus(0.5413) ~= 1.0 keeps early NLL gradients small
-            b[num_chunks : num_chunks + self.N_SIGMA].fill_(0.5413)
-            b[num_chunks + self.N_SIGMA : 2 * num_chunks + self.N_SIGMA].fill_(-1.0)
-            # softplus(1.8546) ~= 2.0: initial envelope width (was +-1)
-            b[2 * num_chunks + self.N_SIGMA :].fill_(1.8546)
+            gap = [k for k in range(NUM_Q) if k != MEDIAN_IDX]
+            b[:, gap] = -2.2  # softplus(-2.2) ~= 0.1
 
-    def forward(
-        self, h_last: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, h_last: torch.Tensor) -> torch.Tensor:
         x = self.swiglu(self.norm(h_last))
-        nc = self.num_chunks
-        mu, raw_sigma, env_lo, raw_w = self.proj(x).split([nc, self.N_SIGMA, nc, nc], dim=-1)
-        return mu, F.softplus(raw_sigma) + 1e-3, env_lo, env_lo + F.softplus(raw_w)
+        raw = self.proj(x).view(-1, self.num_chunks, NUM_Q)
+        m = MEDIAN_IDX
+        med = raw[..., m : m + 1]
+        # gaps ordered outward: lower side raw[m-1], raw[m-2], ...; upper side raw[m+1], ...
+        up = torch.cumsum(F.softplus(raw[..., m + 1 :]), dim=-1)
+        lo = torch.cumsum(F.softplus(raw[..., :m].flip(-1)), dim=-1).flip(-1)
+        return torch.cat([med - lo, med, med + up], dim=-1)
 
 
 class TrendPredictor(nn.Module):
@@ -194,7 +196,7 @@ class TrendPredictor(nn.Module):
         in_steps: torch.Tensor,
         horizon_steps: torch.Tensor,
         log_scale_ratio: torch.Tensor,
-    ) -> tuple[torch.Tensor, ...]:
+    ) -> torch.Tensor:
         """
         Args:
             x: [B, S, patch_size, 2] (float32: [value, value diff],
@@ -207,12 +209,9 @@ class TrendPredictor(nn.Module):
             log_scale_ratio: [B] (float32, log of the origin frame's recent-window
                 scale over its full-prefix scale)
         Returns:
-            (mu, sigma, env_lo, env_hi, latent): mu [B, num_chunks]
-            per-chunk mean deltas, sigma [B, 16] Laplace scales of the
-            16 sub-chunk levels around their parent chunk level, env_lo /
-            env_hi [B, num_chunks] min / max of the future points per
-            chunk (tailRef-relative levels); latent [B, d_model] is the conditioned last-patch
-            representation, consumed by the TrendHead.
+            q [B, num_chunks, NUM_Q]: quantiles (TAUS) of each chunk's
+            future mean level, tailRef-relative, non-decreasing in the
+            last axis.
         """
         h = self.encode_all(x, mask)
 
@@ -223,10 +222,7 @@ class TrendPredictor(nn.Module):
         log_in = torch.log(torch.clamp(in_steps.to(x.dtype), min=1.0))
         log_horizon = torch.log(torch.clamp(horizon_steps.to(x.dtype), min=1.0))
         cond = torch.stack([log_in, log_horizon, log_scale_ratio.to(x.dtype)], dim=-1)  # [B, 3]
-        h_last = h_last + self.cond_proj(cond)
-
-        mu, sigma, env_lo, env_hi = self.head(h_last)
-        return mu, sigma, env_lo, env_hi, h_last
+        return self.head(h_last + self.cond_proj(cond))
 
     def encode_all(
         self,
@@ -278,189 +274,6 @@ class TrendPredictor(nn.Module):
         return h
 
 
-class TrendHead(nn.Module):
-    """One-shot trend + residual head, exported as its own ONNX model.
-
-    Emits the full 64-point curve in a single call, decomposed as a
-    low-frequency trend plus a per-point residual:
-
-    - Trend: a cosine basis (K = 7, phi_k(t) = cos(pi * k * t) on
-      t_j = (j + 0.5) / 64). Coefficients come from a small MLP on
-      the latent and are projected so the trend's four chunk means
-      equal the encoder levels L = cumsum(mu) exactly. The trend
-      carries horizon-wide shape (gradient, slow waves); its highest
-      basis component has a period of ~21 points, so it cannot
-      express point-level jitter.
-    - Residual: a per-point MLP over the 64 points. Each point
-      sees the latent, its parent chunk's level with the two
-      neighbouring levels (edge-replicated), local-coordinate
-      features (u - 0.5, t - 0.5, then sin/cos(2 pi k u) for
-      k = 1..fourier_k, u the in-chunk coordinate, t the position
-      in the horizon), and the last TAIL_LEN raw normalized
-      prefix values (the tail, expressed in the head's output
-      frame: prefix values minus the tail reference the targets
-      are centered by). The raw per-point output is projected to
-      zero mean within each 16-point parent chunk, so the
-      residual cannot move chunk means. The tail only conditions
-      the per-point values; it cannot move chunk means either.
-
-    The trend's chunk means are L and the residual's chunk means
-    are 0, so the composed curve's chunk means equal L exactly:
-    the head changes shape only and cannot move the encoder's
-    chunk means, by construction. Values only, no distribution:
-    the band stays the encoder's 4-chunk sigma.
-    """
-
-    NUM_POINTS = 64
-    NUM_CHUNKS = 4
-    CHUNK_LEN = 16
-    N_BASIS = 7
-    TAIL_LEN = 64
-
-    def __init__(
-        self, latent_dim: int = 128, hidden_dim: int = 128, fourier_k: int = 1
-    ) -> None:
-        super().__init__()
-        if not 0 <= fourier_k <= 4:  # k=8 is Nyquist for 16-point chunks (cos == 0)
-            raise ValueError(f"fourier_k must be in 0..4, got {fourier_k}")
-        self.fourier_k = fourier_k
-        self.latent_dim = latent_dim
-        self.hidden_dim = hidden_dim
-
-        # Cosine basis on the fixed 64-point grid, its chunk means M,
-        # and G = (M M^T)^-1 for the anchoring projection.
-        t = (torch.arange(self.NUM_POINTS, dtype=torch.float32) + 0.5) / self.NUM_POINTS
-        k = torch.arange(self.N_BASIS, dtype=torch.float32)
-        phi = torch.cos(math.pi * t.unsqueeze(1) * k.unsqueeze(0))  # [64, 7]
-        m = phi.view(self.NUM_CHUNKS, self.CHUNK_LEN, self.N_BASIS).mean(dim=1)
-        g = torch.linalg.inv(m @ m.T)  # [4, 4]
-        self.register_buffer("phi", phi, persistent=False)
-        self.register_buffer("chunk_basis_mean", m, persistent=False)
-        self.register_buffer("chunk_gram_inv", g, persistent=False)
-
-        # Chunk index with edge-replicated neighbours, for the
-        # residual MLP's per-chunk level features.
-        cidx = torch.arange(self.NUM_CHUNKS)
-        self.register_buffer(
-            "idx_prev_chunk", (cidx - 1).clamp(min=0), persistent=False
-        )
-        self.register_buffer(
-            "idx_next_chunk",
-            (cidx + 1).clamp(max=self.NUM_CHUNKS - 1),
-            persistent=False,
-        )
-
-        # Per-point local features for the residual MLP: the
-        # in-chunk coordinate u = (n + 0.5) / CHUNK_LEN of each of
-        # the 64 points (n the point's index within its chunk),
-        # as [u - 0.5, t - 0.5, sin(2 pi u), cos(2 pi u)], and the parent
-        # chunk index of each point.
-        pts = torch.arange(self.NUM_POINTS)
-        local = (pts % self.CHUNK_LEN).to(torch.float32)
-        u = (local + 0.5) / self.CHUNK_LEN
-        # sin/cos(2 pi k u) for k = 1..fourier_k (k = 1: one harmonic)
-        # t = (n + 0.5) / 64: position over the whole horizon, so
-        # chunks with identical levels are not forced to the same shape
-        t = (pts.to(torch.float32) + 0.5) / self.NUM_POINTS
-        feats = [u - 0.5, t - 0.5]
-        for kk in range(1, fourier_k + 1):
-            feats += [torch.sin(2.0 * math.pi * kk * u), torch.cos(2.0 * math.pi * kk * u)]
-        pos_feat = torch.stack(feats, dim=-1)  # [64, 2 + 2 fourier_k]
-        n_pos = pos_feat.shape[-1]
-        self.register_buffer("pos_feat", pos_feat, persistent=False)
-        self.register_buffer(
-            "chunk_of_point", pts // self.CHUNK_LEN, persistent=False
-        )
-
-        # Trend coefficient MLP on the latent only.
-        trend_dim = latent_dim // 2
-        self.trend_norm = RMSNorm(latent_dim)
-        self.trend_fc1 = nn.Linear(latent_dim, trend_dim, bias=True)
-        self.trend_fc2 = nn.Linear(trend_dim, self.N_BASIS, bias=True)
-
-        # Residual per-point MLP (weight-shared across points):
-        # latent ++ [L_c, L_prev, L_next] ++ pos features ++ tail.
-        # Split into a shared Linear over the latent_dim + TAIL_LEN
-        # point-constant features (latent ++ tail, computed once per
-        # row) and a per-point Linear over the 3 + n_pos varying ones
-        # (n_pos = 2 + 2 * fourier_k); bias-free, so the
-        # sum equals one Linear over the concatenation.
-        self.res_in_shared = nn.Linear(
-            latent_dim + self.TAIL_LEN, hidden_dim, bias=False
-        )
-        self.res_in_pt = nn.Linear(3 + n_pos, hidden_dim, bias=False)
-        self.res_norm = RMSNorm(hidden_dim)
-        self.res_swiglu = SwiGLU(hidden_dim, hidden_dim * 2, dropout=0.0)
-        # light conv along the 64-point axis (mixes neighbouring points)
-        self.res_conv = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=5, padding=2)
-        self.res_out = nn.Linear(hidden_dim, 1, bias=True)
-        # Near-zero init: the untrained residual is ~0 (the curve is the
-        # anchored trend), yet gradients reach the residual path from step 1.
-        nn.init.normal_(self.res_out.weight, std=1e-3)
-        nn.init.zeros_(self.res_out.bias)
-
-    def forward(
-        self,
-        latent: torch.Tensor,
-        mu: torch.Tensor,
-        tail: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Args:
-            latent: [B, latent_dim] encoder latent
-            mu: [B, 4] encoder per-chunk mean deltas
-            tail: [B, TAIL_LEN] last raw normalized prefix values
-                minus the tail reference, in the output frame. Prefixes
-                shorter than TAIL_LEN are front-padded by repeating the
-                first value (as in training), not with zeros.
-        Returns:
-            (values, trend, residual): values [B, 64] composed curve
-            (chunk mean levels relative to the input tail mean),
-            trend [B, 64] its low-frequency component, residual
-            [B, 64] the per-point component (zero mean within each
-            parent chunk), with values == trend + residual exactly.
-        """
-        bsz = latent.shape[0]
-        levels = torch.cumsum(mu, dim=1)  # [B, 4]
-
-        # Trend: project the raw coefficients onto the constraint
-        # that the trend's chunk means equal the encoder levels.
-        a_raw = self.trend_fc2(
-            F.silu(self.trend_fc1(self.trend_norm(latent)))
-        )  # [B, 7]
-        m = self.chunk_basis_mean
-        a = a_raw + (levels - a_raw @ m.T) @ self.chunk_gram_inv.T @ m
-        trend = a @ self.phi.T  # [B, 64]
-
-        # Residual: per-point MLP. Each point's features are the
-        # latent, its parent chunk's level with the two neighbours
-        # (edge-replicated), the local-coordinate features, and the
-        # tail. The raw output is projected to zero mean within
-        # each parent chunk, so the residual cannot move chunk
-        # means.
-        cop = self.chunk_of_point
-        pt_feats = torch.cat(
-            [
-                levels[:, cop].unsqueeze(-1),
-                levels[:, self.idx_prev_chunk[cop]].unsqueeze(-1),
-                levels[:, self.idx_next_chunk[cop]].unsqueeze(-1),
-                self.pos_feat.unsqueeze(0).expand(bsz, self.NUM_POINTS, -1),
-            ],
-            dim=-1,
-        )  # [B, 64, 3 + 2 + 2*fourier_k]
-        const = torch.cat([latent, tail], dim=-1)  # [B, latent_dim + TAIL_LEN]
-        h = self.res_in_shared(const).unsqueeze(1) + self.res_in_pt(pt_feats)
-        h = self.res_swiglu(self.res_norm(h))
-        h = F.silu(self.res_conv(h.transpose(1, 2))).transpose(1, 2)
-        r = self.res_out(h).squeeze(-1)  # [B, 64]
-        r = r.view(bsz, self.NUM_CHUNKS, self.CHUNK_LEN)
-        r = r - r.mean(dim=-1, keepdim=True)
-        r = r.reshape(bsz, self.NUM_POINTS)
-
-        values = trend + r
-        return values, trend, r
-
-
 def export_onnx(
     model: TrendPredictor,
     output_path: str | Path,
@@ -491,11 +304,7 @@ def export_onnx(
         "in_steps": {0: "batch_size"},
         "horizon_steps": {0: "batch_size"},
         "log_scale_ratio": {0: "batch_size"},
-        "mu": {0: "batch_size"},
-        "sigma": {0: "batch_size"},
-        "env_lo": {0: "batch_size"},
-        "env_hi": {0: "batch_size"},
-        "latent": {0: "batch_size"},
+        "q": {0: "batch_size"},
     }
     if not fixed_seq_len:
         dynamic_axes["x"][1] = "seq_len"
@@ -516,44 +325,7 @@ def export_onnx(
         opset_version=17,
         do_constant_folding=True,
         input_names=["x", "mask", "last_idx", "in_steps", "horizon_steps", "log_scale_ratio"],
-        output_names=["mu", "sigma", "env_lo", "env_hi", "latent"],
+        output_names=["q"],
         dynamic_axes=dynamic_axes,
-        dynamo=False,
-    )
-
-
-def export_head_onnx(
-    head: TrendHead,
-    output_path: str | Path,
-) -> None:
-    """Exports the one-shot trend + residual head.
-
-    Inputs: latent [B, latent_dim], mu [B, 4], tail [B, TAIL_LEN].
-    Outputs: values, trend, residual, each [B, 64]. The point axis
-    is static (the 64-point grid is a contract constant); only the
-    batch axis is dynamic.
-    """
-    head.eval()
-    device = next(head.parameters()).device
-    dummy_latent = torch.randn(1, head.latent_dim, device=device)
-    dummy_mu = torch.randn(1, head.NUM_CHUNKS, device=device)
-    dummy_tail = torch.randn(1, head.TAIL_LEN, device=device)
-    torch.onnx.export(
-        head,
-        (dummy_latent, dummy_mu, dummy_tail),
-        str(output_path),
-        export_params=True,
-        opset_version=17,
-        do_constant_folding=True,
-        input_names=["latent", "mu", "tail"],
-        output_names=["values", "trend", "residual"],
-        dynamic_axes={
-            "latent": {0: "batch_size"},
-            "mu": {0: "batch_size"},
-            "tail": {0: "batch_size"},
-            "values": {0: "batch_size"},
-            "trend": {0: "batch_size"},
-            "residual": {0: "batch_size"},
-        },
         dynamo=False,
     )

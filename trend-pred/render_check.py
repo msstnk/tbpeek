@@ -1,21 +1,14 @@
 #!/usr/bin/env python
-"""Render-check for trend-pred forecasts (encoder + TrendHead ONNX).
+"""Render-check for trend-pred forecasts (quantile encoder ONNX).
 
-Runs an exported encoder/head ONNX pair over scalar series read directly
-from tfevents files (no training cache involved) and writes one PNG per
-series -- history, true future, the encoder's 4 chunk levels with the
-+/-2 sigma band, and the head's 64-point curve -- plus a stdout summary
-line per series (tag, length, true vs predicted mean |diff| of the
-future). When the encoder ONNX has "env_lo" / "env_hi" outputs, the
-per-chunk envelope (the range the future points can lie in) is drawn
-as a filled band, the 16-value sigma as dashed +/-2 sigma lines around
-each sub-chunk's parent chunk level, and the per-point inclusion rate
-of the true future plus the mean envelope width are printed. Older
-exports still render: a "rho" output gives the head curve +/- 2 rho
-band (with its 64-segment coverage), else only the +/-2 sigma band.
-Intended for eyeballing a new export against known series
-before deploying it, and for comparing model variants on the same
-samples.
+Runs an exported encoder ONNX over scalar series read directly from
+tfevents files (no training cache involved) and writes one PNG per
+series -- history, true future, the centre (Q50 of each of the 4 chunks,
+a solid line per chunk) and the centre +/- Sigma band, with
+Sigma = (Q84 - Q16) / 2 -- plus a stdout summary line per series (tag,
+length, band coverage of the true future). Intended for eyeballing a new
+export against known series before deploying it, and for comparing
+model variants on the same samples.
 
 The inference protocol replicates the training pipeline in train.py and
 the deployed tbpeek frontend:
@@ -27,29 +20,19 @@ the deployed tbpeek frontend:
 - instance norm: the encoder value channel carries the per-patch
   causal frame of the prefix (patch j normalized by the mean and
   the p90 - p10 scale -- fallbacks: pop std, then 1.0 -- of the
-  points up to its own end). The tail reference, the head tail and
-  the restore below use the origin frame: the full-prefix mean and the
-  p90 - p10 scale of the last min(n, 512) points (train.origin_scale), norm = clip((v - mean) / scale,
+  points up to its own end). The tail reference and the restore use
+  the origin frame: the full-prefix mean and the p90 - p10 scale of the
+  last min(n, 512) points (train.origin_scale), norm = clip((v - mean) / scale,
   -10, 10).
 - encoder input x: [1, 256, 32, 2] patch-major; channels per point are
   [value, clip(diff of value, -10, 10) with diff[0] = 0];
   zero padding. mask [1, 256] bool for patches < ceil(n / 32);
   last_idx = num_patches - 1; in_steps = float32(n);
-  horizon_steps = float32(horizon); log_scale_ratio as above.
-- the encoder declares exactly the inputs x / mask / last_idx /
-  in_steps / horizon_steps / log_scale_ratio (= log(scale / full-prefix scale)); the value channel carries the
-  per-patch-framed prefix itself.
-- restore: tailK = max(1, min(n, max(1, horizon // 8))); tailRef = mean
-  of the last tailK normalized prefix values; chunk level[c] =
-  mean + scale * (tailRef + cumsum(mu)[c]); band = level +/-
-  2*sigma*scale.
-- head values are chunk-mean levels relative to tailRef (the same frame
-  as cumsum(mu)), so the absolute head value is
-  mean + scale * (tailRef + values[j]).
-- head generations that declare a tail input additionally get the
-  last 64 normalized prefix values minus tailRef, clipped to
-  [-10, 10] (left-padded with the earliest value when the prefix is
-  shorter than 64), matching train.py's tail conditioning.
+  horizon_steps = float32(horizon); log_scale_ratio = log(scale / full-prefix scale).
+- the encoder output q [1, 4, 9] holds the quantiles (model.TAUS) of each
+  chunk's future mean level relative to tailRef. Restore: tailK =
+  max(1, min(n, max(1, horizon // 8))); tailRef = mean of the last tailK
+  normalized prefix values; value = mean + scale * (tailRef + q).
 
 Series loading mirrors train.py's loader: events sorted by
 (step, wall_time), steps deduplicated keeping the latest, and a series
@@ -59,8 +42,7 @@ shorter than 20 points are skipped as too short to split.
 
 Usage:
     python render_check.py --encoder trend_predictor.onnx \
-        --head trend_head.onnx [--data-dir samples] \
-        [--out-dir renders] [--tags lora_rank Loss]
+        [--data-dir samples] [--out-dir renders] [--tags lora_rank Loss]
 """
 
 import argparse
@@ -75,11 +57,11 @@ PATCH = 32
 MAX_PATCHES = 256
 CHUNKS = 4
 MAX_WINDOW = 10240  # evaluation window (last points); 80% = the 8192 input cap
-BAND_K = 2.0
 MIN_LENGTH = 20
 
 ROOT = Path(__file__).resolve().parent  # trend-pred/
 sys.path.insert(0, str(ROOT))
+from model import TAUS
 from train import (
     MAX_ABS_VALUE,
     causal_patch_frames,
@@ -108,19 +90,15 @@ def load_series(data_dir: Path) -> tuple[list[tuple[Path, str, np.ndarray]], int
     return out, skipped
 
 
-def build_input(prefix: np.ndarray, horizon: int, enc_has_lsr: bool = True):
+def build_input(prefix: np.ndarray, horizon: int):
     """Encoder feeds for one prefix. Returns (feeds, norm, mean,
     scale) where norm / mean / scale are the ORIGIN frame
     (full-prefix mean, scale of the last min(L, 512) points) used for
-    the tail reference, the head tail and the restore; the value
-    channel itself is built from the per-patch causal frame.
-    Encoders exported before the log_scale_ratio input existed take
-    the full-prefix scale as the origin scale and no ratio feed."""
+    the tail reference and the restore; the value channel itself is
+    built from the per-patch causal frame."""
     n = len(prefix)
     mean = float(np.mean(prefix))
     scale, scale_global = origin_scale(prefix)
-    if not enc_has_lsr:
-        scale = scale_global
     norm = np.clip((prefix.astype(np.float64) - mean) / scale, -10.0, 10.0)
     means, patch_scales = causal_patch_frames(prefix, PATCH)
     base = _apply_patch_frames(prefix, means, patch_scales, PATCH)
@@ -141,15 +119,12 @@ def build_input(prefix: np.ndarray, horizon: int, enc_has_lsr: bool = True):
         "last_idx": np.array([num_patches - 1], dtype=np.int64),
         "in_steps": np.array([n], dtype=np.float32),
         "horizon_steps": np.array([horizon], dtype=np.float32),
+        "log_scale_ratio": np.array([math.log(scale / scale_global)], dtype=np.float32),
     }
-    if enc_has_lsr:
-        feeds["log_scale_ratio"] = np.array(
-            [math.log(scale / scale_global)], dtype=np.float32
-        )
     return feeds, norm, mean, scale
 
 
-def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool, enc_has_lsr: bool = True):
+def run_forecast(enc, series: np.ndarray):
     total = len(series)
     window = series[-MAX_WINDOW:] if total > MAX_WINDOW else series
     wsplit = max(1, int(len(window) * 0.8))
@@ -161,83 +136,23 @@ def run_forecast(enc, head, series: np.ndarray, head_has_tail: bool, enc_has_lsr
     # the last patch is full (the plotted prefix stays untrimmed).
     model_prefix = prefix[len(prefix) % PATCH :] if len(prefix) >= PATCH else prefix
     n = len(model_prefix)
-    feeds, norm, mean, scale = build_input(model_prefix, horizon, enc_has_lsr)
-    res = enc.run(None, feeds)
-    vals = {o.name: v for o, v in zip(enc.get_outputs(), res)}
-    mu = np.asarray(vals["mu"], dtype=np.float64).reshape(-1)
-    sigma = np.asarray(vals["sigma"], dtype=np.float64).reshape(-1)
-    latent = np.asarray(vals["latent"], dtype=np.float32)
+    feeds, norm, mean, scale = build_input(model_prefix, horizon)
+    q = np.asarray(enc.run(["q"], feeds)[0], dtype=np.float64).reshape(CHUNKS, len(TAUS))
 
     tail_k = max(1, min(n, max(1, horizon // (CHUNKS * 2))))
     tail_ref = float(np.mean(norm[-tail_k:]))
-    levels_norm = tail_ref + np.cumsum(mu)
-    levels = mean + scale * levels_norm
-    sig16 = None
-    lows = highs = None
-    if sigma.size == 16:
-        # sub-chunk j is centered on its parent chunk's level
-        centers = np.repeat(levels, 16 // CHUNKS)
-        sig16 = (centers - BAND_K * sigma * scale, centers + BAND_K * sigma * scale)
-    else:
-        lows = levels - BAND_K * sigma * scale
-        highs = levels + BAND_K * sigma * scale
-
-    head_feeds = {
-        "latent": latent,
-        "mu": np.asarray(vals["mu"], dtype=np.float32),
-    }
-    if head_has_tail:
-        tail = np.clip(norm[-64:] - tail_ref, -10.0, 10.0)
-        if tail.size < 64:
-            tail = np.concatenate(
-                [np.full(64 - tail.size, tail[0]), tail]
-            )
-        head_feeds["tail"] = tail.reshape(1, 64).astype(np.float32)
-    hres = head.run(None, head_feeds)
-    hvals = {o.name: v for o, v in zip(head.get_outputs(), hres)}
-    hv = np.asarray(hvals["values"], dtype=np.float64).reshape(-1)
-    head_vals = mean + scale * (tail_ref + hv)
-    if horizon < 64:
-        # the 64-point level is never supervised below h = 64 (see
-        # build_packed_batch level_valid): fall back to the chunk levels
-        head_vals = np.repeat(levels, 64 // CHUNKS)
-
-    rho_band = None
-    if "rho" in vals:
-        # rho is per chunk in the normalized frame; 16 head points per chunk
-        rho = np.asarray(vals["rho"], dtype=np.float64).reshape(-1)
-        rho_pt = np.repeat(rho, 64 // CHUNKS) * scale
-        lo, hi = head_vals - BAND_K * rho_pt, head_vals + BAND_K * rho_pt
-        # true future as 64 segment means (the training target's form)
-        edges = np.linspace(0, horizon, 65).astype(int)
-        seg = np.array(
-            [future[edges[i] : max(edges[i + 1], edges[i] + 1)].mean() for i in range(64)]
-        )
-        rho_band = (lo, hi, float(np.mean((seg >= lo) & (seg <= hi))))
-
-    env = None
-    if "env_lo" in vals and "env_hi" in vals:
-        e_lo = mean + scale * (tail_ref + np.asarray(vals["env_lo"], dtype=np.float64).reshape(-1))
-        e_hi = mean + scale * (tail_ref + np.asarray(vals["env_hi"], dtype=np.float64).reshape(-1))
-        # chunk of future point t: boundaries (horizon * k) // CHUNKS
-        edges = (horizon * np.arange(CHUNKS + 1)) // CHUNKS
-        chunk_of = np.searchsorted(edges[1:], np.arange(horizon), side="right")
-        inside = (future >= e_lo[chunk_of]) & (future <= e_hi[chunk_of])
-        env = (e_lo, e_hi, float(np.mean(inside)), float(np.mean(e_hi - e_lo)))
+    q = mean + scale * (tail_ref + q)  # [4, K] restored
+    centre = q[:, TAUS.index(0.50)]
+    sigma = (q[:, TAUS.index(0.84)] - q[:, TAUS.index(0.16)]) / 2
 
     return {
-        "env": env,
-        "sig16": sig16,
-        "rho_band": rho_band,
         "total": total,
         "horizon": horizon,
         "split": split,
         "prefix": prefix,
         "future": future,
-        "levels": levels,
-        "lows": lows,
-        "highs": highs,
-        "head": head_vals,
+        "centre": centre,
+        "sigma": sigma,
     }
 
 
@@ -260,8 +175,7 @@ def resolve_dir(arg: str | None, default: Path, *, project_relative: bool) -> Pa
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--encoder", required=True, help="encoder ONNX path")
-    ap.add_argument("--head", required=True, help="head ONNX path")
+    ap.add_argument("--encoder", required=True, help="encoder ONNX path (output q)")
     ap.add_argument(
         "--data-dir",
         default=None,
@@ -288,9 +202,6 @@ def main() -> None:
     import onnxruntime as ort
 
     enc = ort.InferenceSession(args.encoder, providers=["CPUExecutionProvider"])
-    head = ort.InferenceSession(args.head, providers=["CPUExecutionProvider"])
-    head_has_tail = any(i.name == "tail" for i in head.get_inputs())
-    enc_has_lsr = any(i.name == "log_scale_ratio" for i in enc.get_inputs())
     print(f"encoder inputs: {[i.name for i in enc.get_inputs()]}")
 
     data_dir = resolve_dir(args.data_dir, ROOT / "samples", project_relative=True)
@@ -309,67 +220,27 @@ def main() -> None:
 
     used_names: dict[str, int] = {}
     for ef, tag, series in series_list:
-        r = run_forecast(enc, head, series, head_has_tail, enc_has_lsr)
+        r = run_forecast(enc, series)
         split, horizon = r["split"], r["horizon"]
         prefix, future = r["prefix"], r["future"]
         length = r["total"]
+        centre, sigma = r["centre"], r["sigma"]
 
         fig, ax = plt.subplots(figsize=(12, 5), dpi=100)
         hx = np.arange(split - len(prefix), split)
         ax.plot(hx, prefix, color="#888", lw=0.7, label="history")
         fx = np.arange(split, split + horizon)
         ax.plot(fx, future, color="#1a7f37", lw=0.9, label="true future")
-        rb = r["rho_band"]
-        env, sig16 = r["env"], r["sig16"]
         for c in range(CHUNKS):
             x0 = split + c * horizon / CHUNKS
             x1 = split + (c + 1) * horizon / CHUNKS
-            if env is not None:
-                ax.fill_between(
-                    [x0, x1], [env[0][c]] * 2, [env[1][c]] * 2,
-                    color="#d29922", alpha=0.18, lw=0,
-                )
-            elif rb is None and sig16 is None:
-                ax.fill_between(
-                    [x0, x1], [r["lows"][c]] * 2, [r["highs"][c]] * 2,
-                    color="#d29922", alpha=0.18, lw=0,
-                )
-            ax.plot([x0, x1], [r["levels"][c]] * 2, color="#d29922", lw=1.6)
-            if rb is not None and env is None:
-                ax.plot(
-                    [x0, x1], [r["lows"][c]] * 2,
-                    color="#57606a", lw=1.0, ls="--",
-                )
-                ax.plot(
-                    [x0, x1], [r["highs"][c]] * 2,
-                    color="#57606a", lw=1.0, ls="--",
-                )
-        if sig16 is not None:
-            # sub-chunk j spans horizon share [(h j)//16, (h (j+1))//16)
-            for j in range(16):
-                x0 = split + (horizon * j) // 16
-                x1 = split + (horizon * (j + 1)) // 16
-                for edge in sig16:
-                    ax.plot([x0, x1], [edge[j]] * 2, color="#57606a", lw=1.0, ls="--")
-        ax.plot(
-            [], [], color="#d29922", lw=1.6,
-            label="encoder 4 chunks"
-            + (" (+/-2 sigma)" if rb is None and env is None and sig16 is None else ""),
-        )
-        if env is not None:
-            ax.fill_between([], [], [], color="#d29922", alpha=0.18, lw=0, label="envelope")
-        if sig16 is not None or (rb is not None and env is None):
-            ax.plot(
-                [], [], color="#57606a", lw=1.0, ls="--",
-                label="encoder +/-2 sigma",
-            )
-        hxx = split + (np.arange(64) + 0.5) * horizon / 64
-        if rb is not None:
             ax.fill_between(
-                hxx, rb[0], rb[1], color="#d29922", alpha=0.18, lw=0,
-                label="head +/-2 rho",
+                [x0, x1], [centre[c] - sigma[c]] * 2, [centre[c] + sigma[c]] * 2,
+                color="#d29922", alpha=0.18, lw=0,
             )
-        ax.plot(hxx, r["head"], color="#bc4c00", lw=1.1, label="head 64")
+            ax.plot([x0, x1], [centre[c]] * 2, color="#d29922", lw=1.6)
+        ax.plot([], [], color="#d29922", lw=1.6, label="Q50 (4 chunks)")
+        ax.fill_between([], [], [], color="#d29922", alpha=0.18, lw=0, label="+/-Sigma")
         ax.axvline(split, color="#444", lw=0.6, ls="--")
         ax.set_title(f"{tag}  len={length} split={split} horizon={horizon}")
         ax.legend(loc="best", fontsize=8)
@@ -383,20 +254,15 @@ def main() -> None:
         fig.savefig(path)
         plt.close(fig)
 
-        true_md = float(np.mean(np.abs(np.diff(future)))) if horizon > 1 else 0.0
-        pred_md = float(np.mean(np.abs(np.diff(r["head"]))))
+        # fraction of the true future inside centre +/- Sigma of its chunk
+        edges = (horizon * np.arange(CHUNKS + 1)) // CHUNKS
+        chunk_of = np.searchsorted(edges[1:], np.arange(horizon), side="right")
+        inside = np.abs(future - centre[chunk_of]) <= sigma[chunk_of]
         print(f"{tag} (from {ef.name}) -> {path}")
         print(
-            f"    n={length}  true future mean|diff|={true_md:.6g}  "
-            f"head curve mean|diff|={pred_md:.6g}"
+            f"    n={length}  mean Sigma={float(np.mean(sigma)):.6g}  "
+            f"+/-Sigma point coverage of true future: {float(np.mean(inside)):.3f}"
         )
-        if env is not None:
-            print(
-                f"    envelope point inclusion of true future: {env[2]:.3f}  "
-                f"mean width: {env[3]:.6g}"
-            )
-        if rb is not None:
-            print(f"    +/-2 rho band coverage of true future (64 segments): {rb[2]:.3f}")
 
 
 if __name__ == "__main__":
