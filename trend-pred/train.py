@@ -1121,6 +1121,47 @@ def evaluate(encoder, loader, device, batch_cfg, limit_steps: int = 0):
     return ls / w, st[0] / w, st[1] / w, [v / w for v in st[2:]]
 
 
+RENDER_TAGS = (
+    "lora_rank/hlora_k99/L10_up,lora_rank/vlora_k99/L1_up,"
+    "lora_rank/hlora_k99/L1_down,val/mor_aux_mae,val/bpb"
+)
+
+
+def _render_best(args, state, out_dir: Path, epoch: int, best_val: float, cache: dict) -> None:
+    """Render the report series with the current best weights via a temp ONNX."""
+    # lazy: render_check imports train
+    import tempfile
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import onnxruntime as ort
+    from render_check import load_series, render_series
+
+    if "series" not in cache:  # parse once per process
+        cache["series"] = {tag: v for _, tag, v in load_series(Path(args.render_data_dir))[0]}
+    # fresh CPU copy: exporting the training model would move it off the GPU
+    m = TrendPredictor(
+        patch_size=args.patch_size, in_channels=2, max_patches=args.max_patches,
+        d_model=args.d_model, n_heads=8, n_layers=5, ffn_mult=2,
+        num_chunks=NUM_CHUNKS, dropout=0.1,
+    )
+    m.load_state_dict({k: v.cpu() for k, v in state.items()})
+    with tempfile.TemporaryDirectory() as tmp:
+        onnx_tmp = Path(tmp) / "render.onnx"
+        export_onnx(m, onnx_tmp, fixed_seq_len=True)
+        enc = ort.InferenceSession(str(onnx_tmp), providers=["CPUExecutionProvider"])
+    for i, tag in enumerate(t for t in args.render_tags.split(",") if t):
+        series = cache["series"].get(tag)
+        if series is None:
+            logger.info("render skip: tag not found: %s", tag)
+            continue
+        path = out_dir / f"ep{epoch:03d}_render{i:02d}.png"
+        render_series(enc, tag, series, path, plt)
+        logger.info("render %s | %s | best val %.4f", path.name, tag, best_val)
+
+
 def train(args: argparse.Namespace) -> None:
     set_seed(args.seed)
     torch.set_float32_matmul_precision("high")
@@ -1259,6 +1300,7 @@ def train(args: argparse.Namespace) -> None:
 
     best_val_loss = float("inf")
     patience_counter = 0
+    render_cache: dict = {}
 
     if len(train_loader) == 0:
         raise ValueError("Training loader is empty (too few series / too small batch).")
@@ -1308,6 +1350,11 @@ def train(args: argparse.Namespace) -> None:
             cfg = {k: v if isinstance(v, (bool, int, float, str, type(None))) else str(v) for k, v in vars(args).items()}
             torch.save({"state": model.state_dict(), "cfg": cfg}, pt_path)
             marker = " *best*"
+            if args.render_data_dir:
+                try:
+                    _render_best(args, model.state_dict(), out_dir, epoch, val_loss, render_cache)
+                except Exception:
+                    logger.warning("render failed (training continues)", exc_info=True)
         else:
             patience_counter += 1
 
@@ -1414,6 +1461,13 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable reading/writing the series cache in data/.cache/",
     )
+    parser.add_argument(
+        "--render-data-dir",
+        type=str,
+        default="samples",
+        help="tfevents dir for per-best renders ('' disables)",
+    )
+    parser.add_argument("--render-tags", type=str, default=RENDER_TAGS)
     return parser.parse_args()
 
 

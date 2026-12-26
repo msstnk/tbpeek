@@ -156,6 +156,44 @@ def run_forecast(enc, series: np.ndarray):
     }
 
 
+def render_series(enc, tag: str, series: np.ndarray, path: Path, plt):
+    """Forecast one series, save its PNG at path; returns (length, mean Sigma, coverage)."""
+    r = run_forecast(enc, series)
+    split, horizon = r["split"], r["horizon"]
+    prefix, future = r["prefix"], r["future"]
+    length = r["total"]
+    centre, sigma = r["centre"], r["sigma"]
+
+    fig, ax = plt.subplots(figsize=(12, 5), dpi=100)
+    hx = np.arange(split - len(prefix), split)
+    ax.plot(hx, prefix, color="#888", lw=0.7, label="history")
+    fx = np.arange(split, split + horizon)
+    ax.plot(fx, future, color="#1a7f37", lw=0.9, label="true future")
+    for c in range(CHUNKS):
+        x0 = split + c * horizon / CHUNKS
+        x1 = split + (c + 1) * horizon / CHUNKS
+        ax.fill_between(
+            [x0, x1], [centre[c] - sigma[c]] * 2, [centre[c] + sigma[c]] * 2,
+            color="#d29922", alpha=0.18, lw=0,
+        )
+        ax.plot([x0, x1], [centre[c]] * 2, color="#d29922", lw=1.6)
+    ax.plot([], [], color="#d29922", lw=1.6, label="Q50 (4 chunks)")
+    ax.fill_between([], [], [], color="#d29922", alpha=0.18, lw=0, label="+/-Sigma")
+    ax.axvline(split, color="#444", lw=0.6, ls="--")
+    ax.set_title(f"{tag}  len={length} split={split} horizon={horizon}")
+    ax.legend(loc="best", fontsize=8)
+    ax.grid(alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+    # fraction of the true future inside centre +/- Sigma of its chunk
+    edges = (horizon * np.arange(CHUNKS + 1)) // CHUNKS
+    chunk_of = np.searchsorted(edges[1:], np.arange(horizon), side="right")
+    inside = np.abs(future - centre[chunk_of]) <= sigma[chunk_of]
+    return length, float(np.mean(sigma)), float(np.mean(inside))
+
+
 def safe_name(tag: str) -> str:
     name = tag.replace("/", "__")
     return re.sub(r"[^A-Za-z0-9_.\-]", "_", name)
@@ -220,48 +258,16 @@ def main() -> None:
 
     used_names: dict[str, int] = {}
     for ef, tag, series in series_list:
-        r = run_forecast(enc, series)
-        split, horizon = r["split"], r["horizon"]
-        prefix, future = r["prefix"], r["future"]
-        length = r["total"]
-        centre, sigma = r["centre"], r["sigma"]
-
-        fig, ax = plt.subplots(figsize=(12, 5), dpi=100)
-        hx = np.arange(split - len(prefix), split)
-        ax.plot(hx, prefix, color="#888", lw=0.7, label="history")
-        fx = np.arange(split, split + horizon)
-        ax.plot(fx, future, color="#1a7f37", lw=0.9, label="true future")
-        for c in range(CHUNKS):
-            x0 = split + c * horizon / CHUNKS
-            x1 = split + (c + 1) * horizon / CHUNKS
-            ax.fill_between(
-                [x0, x1], [centre[c] - sigma[c]] * 2, [centre[c] + sigma[c]] * 2,
-                color="#d29922", alpha=0.18, lw=0,
-            )
-            ax.plot([x0, x1], [centre[c]] * 2, color="#d29922", lw=1.6)
-        ax.plot([], [], color="#d29922", lw=1.6, label="Q50 (4 chunks)")
-        ax.fill_between([], [], [], color="#d29922", alpha=0.18, lw=0, label="+/-Sigma")
-        ax.axvline(split, color="#444", lw=0.6, ls="--")
-        ax.set_title(f"{tag}  len={length} split={split} horizon={horizon}")
-        ax.legend(loc="best", fontsize=8)
-        ax.grid(alpha=0.25)
-        fig.tight_layout()
         base_name = safe_name(tag)
         seen = used_names.get(base_name, 0) + 1
         used_names[base_name] = seen
         fname = base_name if seen == 1 else f"{base_name}_{seen}"
         path = out_dir / f"{fname}.png"
-        fig.savefig(path)
-        plt.close(fig)
-
-        # fraction of the true future inside centre +/- Sigma of its chunk
-        edges = (horizon * np.arange(CHUNKS + 1)) // CHUNKS
-        chunk_of = np.searchsorted(edges[1:], np.arange(horizon), side="right")
-        inside = np.abs(future - centre[chunk_of]) <= sigma[chunk_of]
+        length, mean_sigma, coverage = render_series(enc, tag, series, path, plt)
         print(f"{tag} (from {ef.name}) -> {path}")
         print(
-            f"    n={length}  mean Sigma={float(np.mean(sigma)):.6g}  "
-            f"+/-Sigma point coverage of true future: {float(np.mean(inside)):.3f}"
+            f"    n={length}  mean Sigma={mean_sigma:.6g}  "
+            f"+/-Sigma point coverage of true future: {coverage:.3f}"
         )
 
 
