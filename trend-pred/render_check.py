@@ -109,7 +109,7 @@ def build_input(prefix: np.ndarray, horizon: int):
     diffs[1:] = np.diff(prefix.astype(np.float64)) / np.repeat(patch_scales, PATCH)[1:n]
     x[:n, 0] = base.astype(np.float32)
     x[:n, 1] = np.clip(diffs, -10.0, 10.0).astype(np.float32)
-    x = x.reshape(1, MAX_PATCHES, PATCH, 2)
+    x = np.reshape(x, (1, MAX_PATCHES, PATCH, 2))
     num_patches = math.ceil(n / PATCH)
     mask = np.zeros((1, MAX_PATCHES), dtype=np.bool_)
     mask[0, :num_patches] = True
@@ -125,6 +125,7 @@ def build_input(prefix: np.ndarray, horizon: int):
 
 
 def run_forecast(enc, series: np.ndarray):
+    """Split the series 80/20, run the encoder on the prefix and restore centre / sigma per chunk."""
     total = len(series)
     window = series[-MAX_WINDOW:] if total > MAX_WINDOW else series
     wsplit = max(1, int(len(window) * 0.8))
@@ -195,11 +196,13 @@ def render_series(enc, tag: str, series: np.ndarray, path: Path, plt):
 
 
 def safe_name(tag: str) -> str:
+    """Filesystem-safe file stem for a tag."""
     name = tag.replace("/", "__")
     return re.sub(r"[^A-Za-z0-9_.\-]", "_", name)
 
 
 def resolve_dir(arg: str | None, default: Path, *, project_relative: bool) -> Path:
+    """Resolve a CLI directory against the cwd (or this project's dir if project_relative)."""
     if arg is None:
         return default
     p = Path(arg)
@@ -212,6 +215,7 @@ def resolve_dir(arg: str | None, default: Path, *, project_relative: bool) -> Pa
 
 
 def main() -> None:
+    """CLI entry point."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--encoder", required=True, help="encoder ONNX path (output q)")
     ap.add_argument(

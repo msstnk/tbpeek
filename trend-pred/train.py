@@ -1,3 +1,5 @@
+"""Train the quantile trend predictor on tfevents scalar series and export ONNX."""
+
 from __future__ import annotations
 
 import faulthandler
@@ -40,6 +42,7 @@ from model import MEDIAN_IDX, NUM_Q, TAUS, TrendPredictor, export_onnx
 from tfevents_io import MAX_ABS_VALUE, _load_run_dir
 
 def set_seed(seed: int) -> None:
+    """Seed python, numpy and torch (all CUDA devices)."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -312,12 +315,12 @@ def split_series(
     val_idx = sorted(i for g in groups[:val_count] for i in g)
     train_idx = sorted(i for g in groups[val_count:] for i in g)
     val = [series[i] for i in val_idx]
-    train = [series[i] for i in train_idx]
+    train_part = [series[i] for i in train_idx]
     logger.info(
         "Split by run (%d groups): Train=%d, Val=%d series",
-        len(groups), len(train), len(val),
+        len(groups), len(train_part), len(val),
     )
-    return train, val
+    return train_part, val
 
 
 def _range_or_std(v: np.ndarray) -> float:
@@ -395,9 +398,7 @@ if _NUMBA_AVAILABLE:
         total = 0.0
         prev_e = 0
         for j in range(n_patches):
-            e = patch_size * (j + 1)
-            if e > n:
-                e = n
+            e = min(patch_size * (j + 1), n)
             for t in range(prev_e, e):
                 total += v[t]
             new = np.sort(v[prev_e:e])
@@ -417,13 +418,9 @@ if _NUMBA_AVAILABLE:
             r10 = 0.10 * (e - 1)
             r90 = 0.90 * (e - 1)
             k10 = int(r10)
-            k10h = k10 + 1
-            if k10h > e - 1:
-                k10h = e - 1
+            k10h = min(k10 + 1, e - 1)
             k90 = int(r90)
-            k90h = k90 + 1
-            if k90h > e - 1:
-                k90h = e - 1
+            k90h = min(k90 + 1, e - 1)
             f10 = r10 - k10
             f90 = r90 - k90
             p10 = buf[k10] * (1.0 - f10) + buf[k10h] * f10
@@ -445,9 +442,7 @@ if _NUMBA_AVAILABLE:
         n = v.shape[0]
         for j in range(means.shape[0]):
             s = j * patch_size
-            e = s + patch_size
-            if e > n:
-                e = n
+            e = min(s + patch_size, n)
             m = means[j]
             sc = scales[j]
             for t in range(s, e):
@@ -457,6 +452,17 @@ if _NUMBA_AVAILABLE:
                 elif x < -10.0:
                     x = -10.0
                 out[t] = x
+
+else:
+    _causal_patch_frames_kernel = _apply_patch_frames_kernel = None
+
+
+def _interp(buf: np.ndarray, r: float, e: int) -> float:
+    """Linear-interpolated order statistic at fractional rank r of buf[:e]."""
+    lo = int(r)
+    hi = min(lo + 1, e - 1)
+    f = r - lo
+    return float(buf[lo] * (1.0 - f) + buf[hi] * f)
 
 
 def _causal_patch_frames_numpy(
@@ -479,13 +485,7 @@ def _causal_patch_frames_numpy(
         r10 = 0.10 * (e - 1)
         r90 = 0.90 * (e - 1)
 
-        def _interp(r: float) -> float:
-            lo = int(r)
-            hi = min(lo + 1, e - 1)
-            f = r - lo
-            return float(buf[lo] * (1.0 - f) + buf[hi] * f)
-
-        scale = _interp(r90) - _interp(r10)
+        scale = _interp(buf, r90, e) - _interp(buf, r10, e)
         if scale == 0.0:
             scale = float(np.std(v[:e]))
         if scale == 0.0:
@@ -539,10 +539,10 @@ def _apply_patch_frames_numpy(
 ) -> np.ndarray:
     v = np.asarray(values, dtype=np.float64)
     out = np.empty(len(v), dtype=np.float64)
-    for j in range(len(means)):
+    for j, (m, sc) in enumerate(zip(means, scales)):
         s = j * patch_size
         e = min(s + patch_size, len(v))
-        out[s:e] = (v[s:e] - means[j]) / scales[j]
+        out[s:e] = (v[s:e] - m) / sc
     return np.clip(out, -10.0, 10.0)
 
 
@@ -634,7 +634,7 @@ class PackedDataset(Dataset):
         max_patches: int = 256,
         num_chunks: int = 4,
         seed: int = 42,
-        train: bool = True,
+        is_train: bool = True,
         anchor_head_prob: float = 0.2,
         anchor_tail_prob: float = 0.2,
         ramp_prob: float = 0.0,
@@ -647,10 +647,10 @@ class PackedDataset(Dataset):
         self.T = max_patches * patch_size
         self.num_chunks = num_chunks
         self.seed = seed
-        self.train = train
+        self.is_train = is_train
         self.anchor_head_prob = anchor_head_prob
         self.anchor_tail_prob = anchor_tail_prob
-        self.ramp_prob = ramp_prob if train else 0.0  # validation: never
+        self.ramp_prob = ramp_prob if is_train else 0.0  # validation: never
         self.ramp_max = ramp_max
         # shortest series with one (fallback) position: 1 patch + num_chunks
         min_len = max(DENSE_MIN_IN_LEN, patch_size) + num_chunks
@@ -703,7 +703,7 @@ class PackedDataset(Dataset):
         while True:
             order = (
                 np.random.default_rng((self.seed, epoch, passes)).permutation(n)
-                if self.train
+                if self.is_train
                 else np.arange(n)
             )
             for s in order.tolist():
@@ -726,14 +726,14 @@ class PackedDataset(Dataset):
         if self._plan_cache is None or self._plan_cache[0] != epoch:
             self._plan_cache = (
                 epoch,
-                self._pack(epoch, self.steps if self.train else None),
+                self._pack(epoch, self.steps if self.is_train else None),
             )
         return self._plan_cache[1]
 
     def _draw(self, s: int, rng) -> tuple[int, bool]:
         """(start, flip) of series s."""
         extra = int(self.lens[s] - self.spans[s])
-        if not self.train:
+        if not self.is_train:
             start = int(rng.integers(0, extra + 1)) if extra else 0
             return start, False
         start = 0
@@ -750,7 +750,7 @@ class PackedDataset(Dataset):
     def __getitem__(self, index: tuple[int, int]) -> dict:
         epoch, step = index
         segs = self._plan_epoch(epoch)[step]
-        rng = np.random.default_rng((self.seed, epoch, step, int(self.train)))
+        rng = np.random.default_rng((self.seed, epoch, step, int(self.is_train)))
         # ramp draws use their own stream so that ramp_prob = 0 leaves
         # every other draw (start, flip, position order) untouched
         rrng = np.random.default_rng((self.seed, epoch, step, 2))
@@ -771,7 +771,7 @@ class PackedDataset(Dataset):
         n_pos = span_len // ps
         p = np.arange(n_pos)
         L = ps * (p + 1)
-        if self.train:
+        if self.is_train:
             r = np.where(
                 rng.random(n_pos) < 0.5,
                 DENSE_HORIZON_RATIO,
@@ -822,9 +822,8 @@ class PackedDataset(Dataset):
             per_seg.append((r, c0, span_len, p, h))
         # list every segment's positions (at most one per patch slot, so <= K)
         cols = [[] for _ in range(5)]
-        for j in range(len(per_seg)):
-            r, c0, span_len, p, h = per_seg[j]
-            if not len(p):
+        for r, c0, span_len, p, h in per_seg:
+            if len(p) == 0:
                 continue
             cols[0].append(r * P + c0 + p)
             cols[1].append(np.full(len(p), c0 * ps))
@@ -838,21 +837,23 @@ class PackedDataset(Dataset):
         weight = np.zeros(K, dtype=np.float32)
         weight[:n_real] = 1.0
         if n_real < K:  # pad with repeats of entry 0 at weight 0
-            pad = lambda a: np.concatenate([a, np.repeat(a[:1], K - n_real)])
-            g, seg_start, seg_len, L, h = map(pad, (g, seg_start, seg_len, L, h))
-        return dict(
-            pts=pts,
-            means=means,
-            scales=scales,
-            seg_id=seg_id,
-            pos_in_seg=pos_in_seg,
-            g=g,
-            seg_start=seg_start,
-            seg_len=seg_len,
-            L=L,
-            h=h,
-            weight=weight,
-        )
+            g, seg_start, seg_len, L, h = (
+                np.concatenate([a, np.repeat(a[:1], K - n_real)])
+                for a in (g, seg_start, seg_len, L, h)
+            )
+        return {
+            "pts": pts,
+            "means": means,
+            "scales": scales,
+            "seg_id": seg_id,
+            "pos_in_seg": pos_in_seg,
+            "g": g,
+            "seg_start": seg_start,
+            "seg_len": seg_len,
+            "L": L,
+            "h": h,
+            "weight": weight,
+        }
 
 
 class EpochSampler:
@@ -1070,7 +1071,7 @@ def evaluate(encoder, loader, device, batch_cfg, limit_steps: int = 0):
     """Returns (val loss, median L1, mean Sigma, coverage [NUM_Q]).
 
     The loader yields the fixed packed validation batches
-    (PackedDataset, train=False); the loss is pooled with the
+    (PackedDataset, is_train=False); the loss is pooled with the
     real-position weight so it is exact over all valid positions.
     coverage[k] = P(L_c <= Q(tau_k)) (target: tau_k).
     """
@@ -1081,7 +1082,7 @@ def evaluate(encoder, loader, device, batch_cfg, limit_steps: int = 0):
     nb = 0
     for batch in loader:
         torch.compiler.cudagraph_mark_step_begin()  # reduce-overhead: new graph step
-        if limit_steps > 0 and nb >= limit_steps:
+        if 0 < limit_steps <= nb:
             break
         nb += 1
         inputs, targets = build_packed_batch(batch, device, **batch_cfg)
@@ -1103,6 +1104,7 @@ RENDER_TAGS = (
 
 
 def build_model(args) -> TrendPredictor:
+    """The tiny TrendPredictor sized by --patch-size, --max-patches, --d-model."""
     return TrendPredictor(
         patch_size=args.patch_size, max_patches=args.max_patches, d_model=args.d_model
     )
@@ -1140,6 +1142,7 @@ def _render_best(args, state, out_dir: Path, epoch: int, best_val: float, cache:
 
 
 def train(args: argparse.Namespace) -> None:
+    """Train on the tfevents series, keep the best checkpoint and export its ONNX."""
     set_seed(args.seed)
     torch.set_float32_matmul_precision("high")
     torch.backends.cudnn.allow_tf32 = True
@@ -1183,12 +1186,12 @@ def train(args: argparse.Namespace) -> None:
         series, ids, val_ratio=args.val_ratio, seed=args.seed
     )
 
-    pk = dict(
-        rows=args.packed_rows,
-        patch_size=args.patch_size,
-        max_patches=args.max_patches,
-        num_chunks=NUM_CHUNKS,
-    )
+    pk = {
+        "rows": args.packed_rows,
+        "patch_size": args.patch_size,
+        "max_patches": args.max_patches,
+        "num_chunks": NUM_CHUNKS,
+    }
     train_dataset = PackedDataset(
         train_series,
         seed=args.seed,
@@ -1198,7 +1201,7 @@ def train(args: argparse.Namespace) -> None:
         ramp_max=args.ramp_max,
         **pk,
     )
-    val_dataset = PackedDataset(val_series, seed=args.seed + 10000, train=False, **pk)
+    val_dataset = PackedDataset(val_series, seed=args.seed + 10000, is_train=False, **pk)
     logger.info(
         "Train: %d series, %d points, %d steps/epoch | Val: %d series, %d steps",
         len(train_dataset.series),
@@ -1208,18 +1211,18 @@ def train(args: argparse.Namespace) -> None:
         val_dataset.steps,
     )
 
-    batch_cfg = dict(
-        patch_size=args.patch_size,
-        max_patches=args.max_patches,
-        num_chunks=NUM_CHUNKS,
-    )
-    loader_kw = dict(
-        batch_size=None,
-        num_workers=args.num_workers,
-        pin_memory=(device.type == "cuda"),
-        persistent_workers=args.num_workers > 0,
-        prefetch_factor=4 if args.num_workers > 0 else None,
-    )
+    batch_cfg = {
+        "patch_size": args.patch_size,
+        "max_patches": args.max_patches,
+        "num_chunks": NUM_CHUNKS,
+    }
+    loader_kw = {
+        "batch_size": None,
+        "num_workers": args.num_workers,
+        "pin_memory": (device.type == "cuda"),
+        "persistent_workers": args.num_workers > 0,
+        "prefetch_factor": 4 if args.num_workers > 0 else None,
+    }
     train_loader = DataLoader(
         train_dataset, sampler=EpochSampler(train_dataset.steps), **loader_kw
     )
@@ -1329,7 +1332,7 @@ def train(args: argparse.Namespace) -> None:
             cov,
         )
 
-        if args.patience > 0 and patience_counter >= args.patience:
+        if 0 < args.patience <= patience_counter:
             logger.info(
                 "Early stopping triggered at epoch %d (no improvement for %d epochs).",
                 epoch,
@@ -1351,6 +1354,7 @@ def train(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
+    """Command-line options (see README for the table)."""
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--logs-dir",

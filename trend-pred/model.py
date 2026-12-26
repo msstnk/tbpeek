@@ -1,10 +1,12 @@
+"""Quantile trend-prediction encoder (patch transformer) and its ONNX export."""
+
 from __future__ import annotations
 
 import math
 from pathlib import Path
 
 import torch
-import torch.nn as nn
+from torch import nn
 import torch.nn.functional as F
 
 
@@ -17,11 +19,14 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Scale x by the inverse RMS over the last dim."""
         norm = x.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
         return x * norm * self.weight
 
 
 class SwiGLU(nn.Module):
+    """SwiGLU feed-forward block."""
+
     def __init__(self, d_model: int, hidden_dim: int, dropout: float = 0.0) -> None:
         super().__init__()
         self.w_gate = nn.Linear(d_model, hidden_dim, bias=False)
@@ -30,6 +35,7 @@ class SwiGLU(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """SiLU-gated linear unit followed by the down projection."""
         x = F.silu(self.w_gate(x)) * self.w_up(x)
         x = self.dropout(x)
         return self.w_down(x)
@@ -52,6 +58,7 @@ class CausalSelfAttention(nn.Module):
         self.resid_dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
+        """Multi-head attention restricted by attn_mask."""
         bsz, seq_len, d_model = x.shape
         q, k, v = self.qkv(x).chunk(3, dim=-1)
 
@@ -79,6 +86,8 @@ class CausalSelfAttention(nn.Module):
 
 
 class TransformerBlock(nn.Module):
+    """Pre-norm transformer block: attention then SwiGLU FFN."""
+
     def __init__(
         self,
         d_model: int,
@@ -93,6 +102,7 @@ class TransformerBlock(nn.Module):
         self.ffn = SwiGLU(d_model, ffn_hidden_dim, dropout=dropout)
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
+        """Residual attention and FFN."""
         x = x + self.attn(self.norm1(x), attn_mask)
         x = x + self.ffn(self.norm2(x))
         return x
@@ -128,6 +138,7 @@ class PredictionHead(nn.Module):
             b[:, gap] = -2.2  # softplus(-2.2) ~= 0.1
 
     def forward(self, h_last: torch.Tensor) -> torch.Tensor:
+        """h_last [B, d_model] -> monotone quantiles [B, chunks, NUM_Q]."""
         x = self.swiglu(self.norm(h_last))
         raw = self.proj(x).view(-1, self.num_chunks, NUM_Q)
         m = MEDIAN_IDX
@@ -139,6 +150,8 @@ class PredictionHead(nn.Module):
 
 
 class TrendPredictor(nn.Module):
+    """Patch transformer trunk plus quantile head; forward() gives q [B, chunks, NUM_Q]."""
+
     def __init__(
         self,
         patch_size: int = 32,
@@ -279,6 +292,7 @@ def export_onnx(
     output_path: str | Path,
     fixed_seq_len: bool = True,
 ) -> None:
+    """Export the encoder to ONNX (inputs x, mask, last_idx, in_steps, horizon_steps, log_scale_ratio; output q)."""
     model.eval()
     device = next(model.parameters()).device
 
