@@ -18,8 +18,8 @@ Training code for the models behind tbpeek's **AI Prediction** feature: a generi
 ## Training
 
 ```bash
-uv sync --no-install-project
-.venv/bin/python train.py --logs-dir /path/to/tfevents-root --output-dir ./outputs
+uv sync
+.venv/bin/python -m trend_pred.train --logs-dir /path/to/tfevents-root --output-dir ./outputs
 ```
 
 - Data: `--logs-dir` is scanned recursively for `events.out.tfevents.*`. Parsed series are cached under `data/.cache/<key>/` (key = sha1 of the resolved logs dir and scan parameters; flat float32 file plus a JSON index; `--no-cache` disables). The train/val split is by run (`--val-ratio`); with a single run it splits by series.
@@ -86,7 +86,7 @@ TrendPredictor(
 ## Render check
 
 ```bash
-.venv/bin/python render_check.py --encoder outputs/trend_predictor.onnx --data-dir samples --out-dir renders
+.venv/bin/python -m trend_pred.render_check --encoder outputs/trend_predictor.onnx --data-dir samples --out-dir renders
 ```
 
 Runs the exported model on series read straight from tfevents files and writes one PNG per series (history, true future, the 4-chunk Q50 centre line, and the centre ± Sigma band), with the ±Sigma point coverage of the true future.
@@ -115,9 +115,9 @@ Training can also draw on public learning-curve datasets; thanks to their author
 - PD1 (Google Research, hyperbo/pint), CC BY 4.0.
 - LCBench (Zimmer, Lindauer & Hutter), CC BY 4.0.
 - NAS-Bench-201 (Dong & Yang).
-- TaskSet (Google Research; released for research use, no explicit licence file in the CFBO mirror used).
+- TaskSet (Google Research), CC BY 4.0. The official data is high quality but holds many similar settings, so we download CFBO's preprocessed, averaged subset. If you want all of it (about 95 GB), it is at `gs://gresearch/task_set_data/`.
 
-Sources, download/conversion methods and measured statistics live in [curve_datasets.md](curve_datasets.md).
+Sources, download/conversion methods and measured statistics live in [docs/curve_datasets.md](docs/curve_datasets.md).
 
 ## Use in tbpeek
 

@@ -38,8 +38,8 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from model import MEDIAN_IDX, NUM_Q, TAUS, TrendPredictor, export_onnx
-from tfevents_io import MAX_ABS_VALUE, _load_run_dir
+from trend_pred.model import MEDIAN_IDX, NUM_Q, TAUS, TrendPredictor, export_onnx
+from trend_pred.tfevents_io import MAX_ABS_VALUE, _load_run_dir
 
 def set_seed(seed: int) -> None:
     """Seed python, numpy and torch (all CUDA devices)."""
@@ -1120,7 +1120,7 @@ def _render_best(args, state, out_dir: Path, epoch: int, best_val: float, cache:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import onnxruntime as ort
-    from render_check import load_series, render_series
+    from trend_pred.render_check import load_series, render_series
 
     if "series" not in cache:  # parse once per process
         cache["series"] = {tag: v for _, tag, v in load_series(Path(args.render_data_dir))[0]}
@@ -1172,7 +1172,7 @@ def train(args: argparse.Namespace) -> None:
         # --tags / --patch-size must not share (and overwrite) one cache
         key_src = f"{Path(args.logs_dir).resolve()}|{min_length}|{tag_keywords}|{args.max_scalars_per_tag}"
         key = hashlib.sha1(key_src.encode()).hexdigest()[:8]
-        cache_dir = Path(__file__).parent / "data" / ".cache" / key
+        cache_dir = Path(__file__).resolve().parents[2] / "data" / ".cache" / key
 
     series, ids = load_tfevents_series(
         logs_dir=args.logs_dir,

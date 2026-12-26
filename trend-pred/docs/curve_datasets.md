@@ -40,13 +40,13 @@ not a default.
 ## Reproduction
 
 ```sh
-.venv/bin/python download_curve_datasets.py            # all sources
-.venv/bin/python download_curve_datasets.py pd1 hudson  # subset
-.venv/bin/python convert_curve_datasets.py pd1 lcbench taskset
-.venv/bin/python convert_curve_datasets.py --stats data/curve_datasets/pd1/tfevents
+.venv/bin/python datasets/download.py            # all sources
+.venv/bin/python datasets/download.py pd1 hudson  # subset
+.venv/bin/python datasets/convert.py pd1 lcbench taskset
+.venv/bin/python datasets/convert.py --stats data/curve_datasets/pd1/tfevents
 ```
 
-`download_curve_datasets.py` skips files that are already complete and
+`datasets/download.py` skips files that are already complete and
 resumes partial big files with `curl -C -`. PD1 conversion packs
 shards by uncompressed byte size (row cost varies by >50x; fixed
 row-count shards left most workers idle at the tail).
@@ -78,7 +78,7 @@ row-count shards left most workers idle at the tail).
   (240,084,713 bytes), linked from
   https://github.com/google-research/hyperbo
 - Licence: CC BY 4.0 (per the tarball's README.txt / LICENSE).
-- Conversion (`convert_curve_datasets.py pd1`): reads the four
+- Conversion (`datasets/convert.py pd1`): reads the four
   `pd1_*_results.jsonl.gz` files. One series per (trial, metric)
   for the metrics `train/ce_loss`, `valid/ce_loss`,
   `train/error_rate`, `valid/error_rate`, using the row's
@@ -95,9 +95,9 @@ row-count shards left most workers idle at the tail).
   "LCBench" (TPAMI 2021).
 - Source: figshare project 74151, article 11662422
   (`data_2k_lw.zip`, 339,058,687 bytes); the download URL is
-  resolved through the figshare API in `download_curve_datasets.py`.
+  resolved through the figshare API in `datasets/download.py`.
 - Licence: CC BY 4.0.
-- Conversion (`convert_curve_datasets.py lcbench`): parses
+- Conversion (`datasets/convert.py lcbench`): parses
   `data_2k_lw.json` with Python's `json` module (the file
   contains bare `Infinity` literals from diverged
   configurations, which strict streaming parsers reject;
@@ -112,22 +112,25 @@ row-count shards left most workers idle at the tail).
 
 - What: optimizer hyperparameter curves from Metz et al.,
   "Using a Thousand Optimization Tasks to Learn
-  Hyperparameter Search Strategies" (TaskSet). The official
-  data bucket `gs://task_set_data/task_set_data/` does not allow
-  anonymous listing, so the full set was not mirrored. Instead
-  this uses `taskset_chosen.json`, the subset assembled for
-  learning-curve extrapolation research (30 task families x
-  1,000 configurations, one logged metric per configuration,
-  51 points per curve).
+  Hyperparameter Search Strategies" (TaskSet).
+- Why a preprocessed subset: the official data is high quality but
+  holds many similar settings, so this downloads CFBO's averaged
+  `taskset_chosen.json` (30 task families x 1,000 configurations,
+  one metric per configuration, 51 points per curve). It equals
+  `ys[..., 1]` of the official `adam8p_wide_grid_1k` files,
+  averaged over the 5 replicas. CFBO labels it
+  `Train/val_balanced_accuracy`, though the values look like a loss.
+- All of it (about 95 GB, 11,611 files; anonymous access works):
+  `gs://gresearch/task_set_data/<task>/<optimizer>_10000_replica5.npz`,
+  e.g. `gcloud storage ls gs://gresearch/task_set_data/`.
 - Source: `data.zip` from the CFBO repository's Google Drive
   link (file id `1SWhf1v6QGFDvYvPxXv7yVZiTfOCD0oAs`, linked
   from https://github.com/db-Lee/CFBO), 48,660,556 bytes; the
   zip also contains `data_2k.json` (LCBench full) and
   `od_datasets.json`, which are kept unextracted in the zip.
-- Licence: TaskSet data is released by Google Research for
-  research use; the CFBO bundle is a research mirror. No explicit
-  licence file was present in the mirror.
-- Conversion (`convert_curve_datasets.py taskset`): one series per
+- Licence: CC BY 4.0 (the google-research repository README, for
+  all its datasets). The CFBO bundle ships no licence file.
+- Conversion (`datasets/convert.py taskset`): one series per
   (family, configuration, logged metric), grouped by family.
 
 ### NAS-Bench-201 — converted via restricted unpickling
@@ -139,14 +142,14 @@ row-count shards left most workers idle at the tail).
   Google Drive mirror (file id `1SKW0Cu0u8-gb18zDpaAGi0f74UdXeGKs`;
   originally the figshare private link published in the naszilla
   README, https://github.com/naszilla/naszilla; the sha256 pinned in
-  `convert_curve_datasets.py` is the same for both), plus the LAPT
+  `datasets/convert.py` is the same for both), plus the LAPT
   repository's `nasbench201_*.json` files (final metrics only,
   no curves; unused).
 - Safety path (plain `torch.load` was rejected because
   unpickling can execute code): the file is a legacy torch.save
   artifact — three small header pickle streams, then one
   2.28 GB main pickle stream, no tensor storages. A streaming
-  opcode scan (`scan_pth.py`, pickletools.genops, nothing
+  opcode scan (`datasets/scan_pth.py`, pickletools.genops, nothing
   executed) showed the main stream's 285M opcodes reference
   exactly three globals — `numpy.core.multiarray.scalar`,
   `numpy.dtype`, `_codecs.encode` — with all 293,779 REDUCEs
@@ -155,7 +158,7 @@ row-count shards left most workers idle at the tail).
   first but exhausted RAM building its AST.)
   Conversion therefore loads the file with an Unpickler whose
   `find_class` allowlists exactly those three globals and
-  refuses everything else (`convert_curve_datasets.py nasbench201`).
+  refuses everything else (`datasets/convert.py nasbench201`).
   The conversion first checks the file's sha256 against the audited
   one (`NB201_SHA256`, `b6ff2736…efa42886`) and refuses any other
   file; a different `.pth` needs a new scan and allowlist first.
@@ -170,7 +173,7 @@ row-count shards left most workers idle at the tail).
 ## Converted series statistics
 
 Measured with the project's own loader
-(`convert_curve_datasets.py --stats <dir>`):
+(`datasets/convert.py --stats <dir>`):
 
 | source | files | series | points | len p50 | len p95 | len max | >=600 | >=1280 | >=6000 |
 |---|---|---|---|---|---|---|---|---|---|

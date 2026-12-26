@@ -1,5 +1,5 @@
 /.venv
-/tbpeak.egg-info
+/tbpeek.egg-info
 __pycache__
 
 .local/

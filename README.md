@@ -1,8 +1,8 @@
-# tbpeak
+# tbpeek
 
 tbpeek is a smartphone-native, lightweight server I built so I can check TensorBoard scalar logs while I'm out and about.
 
-<img src="docs/ai-prediction.png" width="360" alt="tbpeak AI Prediction">
+<img src="docs/ai-prediction.png" width="360" alt="tbpeek AI Prediction">
 
 ## Features
 

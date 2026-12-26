@@ -1,6 +1,5 @@
 """CPU-small checks of the quantile contract: .venv/bin/python -m unittest discover -s tests (from trend-pred/)."""
 
-import sys
 import tempfile
 from pathlib import Path
 
@@ -8,8 +7,7 @@ import numpy as np
 import unittest
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from model import MEDIAN_IDX, NUM_Q, TAUS, PredictionHead, TrendPredictor, export_onnx
+from trend_pred.model import MEDIAN_IDX, NUM_Q, TAUS, PredictionHead, TrendPredictor, export_onnx
 
 
 class QuantileTest(unittest.TestCase):

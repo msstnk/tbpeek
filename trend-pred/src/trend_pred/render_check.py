@@ -41,7 +41,7 @@ train.MAX_ABS_VALUE, or if its population std is below 1e-8. Series
 shorter than 20 points are skipped as too short to split.
 
 Usage:
-    python render_check.py --encoder trend_predictor.onnx \
+    python -m trend_pred.render_check --encoder trend_predictor.onnx \
         [--data-dir samples] [--out-dir renders] [--tags SUBSTR ...]
 """
 
@@ -59,11 +59,10 @@ CHUNKS = 4
 MAX_WINDOW = 10240  # evaluation window (last points); 80% = the 8192 input cap
 MIN_LENGTH = 20
 
-ROOT = Path(__file__).resolve().parent  # trend-pred/
-sys.path.insert(0, str(ROOT))
-from model import TAUS
-from tfevents_io import MAX_ABS_VALUE
-from train import (
+ROOT = Path(__file__).resolve().parents[2]  # trend-pred/
+from trend_pred.model import TAUS
+from trend_pred.tfevents_io import MAX_ABS_VALUE
+from trend_pred.train import (
     causal_patch_frames,
     _apply_patch_frames,
     origin_scale,

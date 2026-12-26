@@ -7,11 +7,11 @@ Sources (see curve_datasets.md for details and licences):
   pd1         Google Research PD1 tarball (JSONL trial results)
   lcbench     LCBench data_2k_lw.zip from figshare (article 11662422)
   nasbench201 NAS-Bench-201 v1.0 benchmark .pth via a Google
-              Drive mirror (sha256 pinned in convert_curve_datasets.py)
-  taskset     TaskSet npz files from the public GCS bucket
-              gs://task_set_data/task_set_data/ (bounded subset)
+              Drive mirror (sha256 pinned in datasets/convert.py)
+  taskset     CFBO's preprocessed TaskSet subset (data.zip on
+              Google Drive)
 
-Usage: .venv/bin/python download_curve_datasets.py [source ...]
+Usage: .venv/bin/python datasets/download.py [source ...]
 With no arguments all sources are downloaded. Existing complete
 files are skipped; partial big files are resumed with curl -C -.
 """
@@ -27,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent / "data" / "curve_datasets"
+ROOT = Path(__file__).resolve().parents[1] / "data" / "curve_datasets"
 
 
 def log(msg: str) -> None:
@@ -125,40 +125,18 @@ def nasbench201() -> None:
     log("nasbench201 complete")
 
 
-def taskset(max_bytes: int = 1_500_000_000) -> None:
-    out = ROOT / "taskset" / "raw"
-    out.mkdir(parents=True, exist_ok=True)
-    items = []
-    page_token = ""
-    while True:
-        url = (
-            "https://storage.googleapis.com/storage/v1/b/task_set_data/o"
-            "?prefix=task_set_data/&fields=items(name,size),nextPageToken"
-        )
-        if page_token:
-            url += f"&pageToken={page_token}"
-        resp = fetch_json(url)
-        items.extend(resp.get("items", []))
-        page_token = resp.get("nextPageToken", "")
-        if not page_token:
-            break
-    npz = [i for i in items if i["name"].endswith(".npz")]
-    total_all = sum(int(i["size"]) for i in npz)
-    log(f"taskset: {len(npz)} npz files in bucket, {total_all / 1e9:.1f} GB total")
-    got = 0
-    for i in npz:
-        if got >= max_bytes:
-            break
-        dest = out / Path(i["name"]).name
-        size = int(i["size"])
-        if dest.exists() and dest.stat().st_size == size:
-            got += size
-            continue
-        url = "https://storage.googleapis.com/task_set_data/" + i["name"]
-        curl(url, dest, min_size=size)
-        got += size
-        log(f"taskset: cumulative {got / 1e9:.2f} GB")
-    log(f"taskset subset complete: {got} bytes")
+def taskset() -> None:
+    raw = ROOT / "taskset" / "raw"
+    zip_path = raw / "cfbo_data.zip"
+    curl(
+        "https://drive.usercontent.google.com/download"
+        "?id=1SWhf1v6QGFDvYvPxXv7yVZiTfOCD0oAs&export=download&confirm=t",
+        zip_path,
+        min_size=48_660_556,
+    )
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extract("data/taskset_chosen.json", raw / "cfbo")
+    log("taskset complete")
 
 
 def main() -> None:

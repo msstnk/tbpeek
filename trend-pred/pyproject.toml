@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [tool.uv]
-package = false
+package = true
 
 [build-system]
 requires = ["hatchling"]
@@ -35,3 +35,6 @@ disable = [
     # import order is deliberate (env vars before torch) and lazy imports break the train <-> render_check cycle
     "C0413", "C0415", "R0401",
 ]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/trend_pred"]

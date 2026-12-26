@@ -19,11 +19,11 @@ Series selection (kept deliberately small; see curve_datasets.md):
               ending in _acc1es or _losses (train/valid/test).
   taskset     CFBO taskset_chosen.json curves (validation loss).
 
-Usage: .venv/bin/python convert_curve_datasets.py [source ...]
+Usage: .venv/bin/python datasets/convert.py [source ...]
 With no arguments, pd1 and lcbench are processed. Each source
 prints progress every chunk and a final series/length summary.
 A stats-only pass over an existing tfevents dir can be run with:
-  .venv/bin/python convert_curve_datasets.py --stats data/curve_datasets/pd1/tfevents
+  .venv/bin/python datasets/convert.py --stats data/curve_datasets/pd1/tfevents
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from pathlib import Path
 import numpy as np
 from torch.utils.tensorboard import SummaryWriter
 
-ROOT = Path(__file__).resolve().parent / "data" / "curve_datasets"
+ROOT = Path(__file__).resolve().parents[1] / "data" / "curve_datasets"
 MIN_LEN = 20
 CHUNK_SERIES = 4000
 
@@ -255,7 +255,7 @@ def convert_nasbench201() -> dict:
     """Extract NAS-Bench-201 learning curves from the .pth.
 
     The file is a legacy torch.save pickle. An opcode-level scan
-    (scan_pth.py) showed its main stream references exactly three
+    (datasets/scan_pth.py) showed its main stream references exactly three
     globals -- numpy.core.multiarray.scalar, numpy.dtype and
     _codecs.encode -- so, after checking the file's sha256 against the
     audited one (NB201_SHA256; any other file is refused), it is
@@ -280,7 +280,7 @@ def convert_nasbench201() -> dict:
             raise pickle.UnpicklingError(f"persistent load not allowed: {pid!r}")
 
     src = ROOT / "nasbench201" / "raw" / "NAS-Bench-201-v1_0-e61699.pth"
-    # The allowlist above was derived from this exact file (scan_pth.py);
+    # The allowlist above was derived from this exact file (datasets/scan_pth.py);
     # any other bytes were never audited, so refuse them.
     h = hashlib.sha256()
     with open(src, "rb") as f:
@@ -401,8 +401,7 @@ def convert_taskset() -> dict:
 
 
 def stats_for(logdir: Path) -> dict:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from train import load_tfevents_series
+    from trend_pred.train import load_tfevents_series
 
     try:
         series, ids = load_tfevents_series(logdir, min_length=0)
