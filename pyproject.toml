@@ -28,10 +28,13 @@ dev = [
 include = ["app*"]
 
 [tool.setuptools.package-data]
-app = ["static/*.html"]
+app = ["static/*.html", "static/*.css", "static/js/*.js", "assets/*.onnx"]
 
 [dependency-groups]
 dev = [
     "httpx>=0.29.0",
     "pytest>=9.2.0",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
