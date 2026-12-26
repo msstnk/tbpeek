@@ -663,7 +663,6 @@ class PackedDataset(Dataset):
         self.slots = -(-self.spans // patch_size)  # patch slots a segment occupies
         self.total_points = int(self.spans.sum())
         self._plan_cache: tuple[int, list] | None = None
-        self.spec_steps = -(-self.total_points // (rows * self.T))
         self.steps = len(self._pack(0, None))  # one pass, epoch-0 order
 
     def __len__(self) -> int:
@@ -1185,12 +1184,6 @@ def train(args: argparse.Namespace) -> None:
         series, ids, val_ratio=args.val_ratio, seed=args.seed
     )
 
-    logger.info(
-        "Training mode: dense (all-position supervision); the "
-        "encoder input is the per-patch causal frame of the raw "
-        "normalized span; validation is the dense loss over all "
-        "valid positions of a fixed span set"
-    )
     pk = dict(
         rows=args.packed_rows,
         patch_size=args.patch_size,
@@ -1208,15 +1201,10 @@ def train(args: argparse.Namespace) -> None:
     )
     val_dataset = PackedDataset(val_series, seed=args.seed + 10000, train=False, **pk)
     logger.info(
-        "Packed training: %d series, %d points -> %d steps/epoch "
-        "(R=%d rows, K=%d positions = all; points/(R*T) alone would be %d); "
-        "val: %d series, %d steps",
+        "Train: %d series, %d points, %d steps/epoch | Val: %d series, %d steps",
         len(train_dataset.series),
         train_dataset.total_points,
         train_dataset.steps,
-        args.packed_rows,
-        train_dataset.K,
-        train_dataset.spec_steps,
         len(val_dataset.series),
         val_dataset.steps,
     )
