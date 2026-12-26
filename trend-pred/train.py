@@ -594,7 +594,6 @@ DENSE_HORIZON_RATIO = 0.25
 # train horizon ratio r = h / L: this value with prob. 0.5, else log-uniform
 # in [R_LO, R_HI]; h <= R_HI * T bounds the future buffers of a batch
 R_LO, R_HI = 0.05, 0.50
-L_WEIGHT_CAP = 4.0  # train position sampling: bin weight <= cap * median bin weight
 DENSE_MIN_IN_LEN = 32
 
 
@@ -638,7 +637,6 @@ class PackedDataset(Dataset):
         self,
         series_list: list[np.ndarray],
         rows: int,
-        positions: int,
         patch_size: int = 32,
         max_patches: int = 256,
         num_chunks: int = 4,
@@ -650,7 +648,7 @@ class PackedDataset(Dataset):
         ramp_max: float = 2.0,
     ) -> None:
         self.rows = rows
-        self.K = positions
+        self.K = rows * max_patches  # every patch slot of every row: all positions, fixed shape
         self.patch_size = patch_size
         self.P = max_patches
         self.T = max_patches * patch_size
@@ -830,9 +828,7 @@ class PackedDataset(Dataset):
             pos_in_seg[r, c0 : c0 + n_pos] = np.arange(n_pos)
             p, h = self._positions(span_len, rng)
             per_seg.append((r, c0, span_len, p, h))
-        # list every segment's positions; if more than K, keep a uniform
-        # random K (rng is per-step deterministic, so val stays fixed) rather
-        # than dropping the tail segments / longest contexts
+        # list every segment's positions (at most one per patch slot, so <= K)
         cols = [[] for _ in range(5)]
         for j in range(len(per_seg)):
             r, c0, span_len, p, h = per_seg[j]
@@ -846,19 +842,6 @@ class PackedDataset(Dataset):
         g, seg_start, seg_len, L, h = (
             np.concatenate(c).astype(np.int64) for c in cols
         )
-        if len(g) > K:
-            prob = None
-            if self.train:  # weight inversely to the log2(L) bin's candidate count
-                _, bi, cnt = np.unique(
-                    np.floor(np.log2(L)).astype(np.int64),
-                    return_inverse=True,
-                    return_counts=True,
-                )
-                wb = 1.0 / cnt
-                wb = np.minimum(wb, L_WEIGHT_CAP * np.median(wb))
-                prob = wb[bi] / wb[bi].sum()
-            keep = np.sort(rng.choice(len(g), K, replace=False, p=prob))
-            g, seg_start, seg_len, L, h = (a[keep] for a in (g, seg_start, seg_len, L, h))
         n_real = len(g)
         weight = np.zeros(K, dtype=np.float32)
         weight[:n_real] = 1.0
@@ -1214,7 +1197,6 @@ def train(args: argparse.Namespace) -> None:
     )
     pk = dict(
         rows=args.packed_rows,
-        positions=args.packed_positions,
         patch_size=args.patch_size,
         max_patches=args.max_patches,
         num_chunks=NUM_CHUNKS,
@@ -1231,13 +1213,13 @@ def train(args: argparse.Namespace) -> None:
     val_dataset = PackedDataset(val_series, seed=args.seed + 10000, train=False, **pk)
     logger.info(
         "Packed training: %d series, %d points -> %d steps/epoch "
-        "(R=%d rows, K=%d positions; points/(R*T) alone would be %d); "
+        "(R=%d rows, K=%d positions = all; points/(R*T) alone would be %d); "
         "val: %d series, %d steps",
         len(train_dataset.series),
         train_dataset.total_points,
         train_dataset.steps,
         args.packed_rows,
-        args.packed_positions,
+        train_dataset.K,
         train_dataset.spec_steps,
         len(val_dataset.series),
         val_dataset.steps,
@@ -1415,7 +1397,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--limit-val-steps", type=int, default=0)
     parser.add_argument("--max-patches", type=int, default=256)
     parser.add_argument("--packed-rows", type=int, default=128)
-    parser.add_argument("--packed-positions", type=int, default=24576)
     parser.add_argument("--anchor-head-prob", type=float, default=0.2)
     parser.add_argument(
         "--ramp-prob",

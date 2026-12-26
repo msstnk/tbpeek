@@ -23,9 +23,8 @@ uv sync --no-install-project
 ```
 
 - Data: `--logs-dir` is scanned recursively for `events.out.tfevents.*`. Parsed series are cached under `data/.cache/<key>/` (key = sha1 of the resolved logs dir and scan parameters; flat float32 file plus a JSON index; `--no-cache` disables). The train/val split is by run (`--val-ratio`); with a single run it splits by series.
-- Packed all-position training: several series share each row of `--packed-rows` rows; every full patch is a candidate supervised position, and `--packed-positions` of them are kept per step.
+- Packed all-position training: several series share each row of `--packed-rows` rows; every full patch is a supervised position (all of them, every step; fixed shape of `--packed-rows` × `--max-patches` positions, unused slots carry weight 0).
   - Horizon ratio r = h / L per position: 0.25 with probability 0.5, otherwise log-uniform in [0.05, 0.50]; h is clipped to the segment, and positions with a horizon under 4 points are dropped.
-  - Position sampling is balanced over `log2(L)` bins (weight inversely proportional to the bin's candidates, capped at 4× the median).
   - Segment start is drawn from a head-anchor / tail-anchor / uniform mixture; samples are sign-flipped at random and get a linear ramp with probability `--ramp-prob`.
   - Validation is deterministic and covers every position with r = 0.25.
 - Loss: pinball loss only, averaged over all (chunk, τ), against the realized chunk mean level. The τ = 0.50 term doubles as the level L1.
@@ -70,7 +69,6 @@ TrendPredictor(
 | `--max-patches` | 256 | max patches per series |
 | `--d-model` | 64 | model width |
 | `--packed-rows` | 128 | rows per packed batch |
-| `--packed-positions` | 24576 | supervised positions kept per step |
 | `--anchor-head-prob` | 0.2 | segment-start head anchor probability |
 | `--anchor-tail-prob` | 0.2 | segment-start tail anchor probability |
 | `--ramp-prob` | 0.2 | per-segment linear-ramp augmentation probability |
