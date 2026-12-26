@@ -73,7 +73,7 @@ TrendPredictor(
 | `--anchor-tail-prob` | 0.2 | segment-start tail anchor probability |
 | `--ramp-prob` | 0.2 | per-segment linear-ramp augmentation probability |
 | `--ramp-max` | 2.0 | ramp delta ~ U(±ramp-max × scale) |
-| `--epochs` | 30 | epochs |
+| `--epochs` | 100 | epochs |
 | `--lr` | 1e-4 | learning rate (cosine decay) |
 | `--patience` | 5 | early-stopping patience (0 = off) |
 | `--num-workers` | 4 | DataLoader workers |

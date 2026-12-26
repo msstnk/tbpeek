@@ -62,8 +62,8 @@ MIN_LENGTH = 20
 ROOT = Path(__file__).resolve().parent  # trend-pred/
 sys.path.insert(0, str(ROOT))
 from model import TAUS
+from tfevents_io import MAX_ABS_VALUE
 from train import (
-    MAX_ABS_VALUE,
     causal_patch_frames,
     _apply_patch_frames,
     origin_scale,

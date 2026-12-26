@@ -37,7 +37,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from model import MEDIAN_IDX, NUM_Q, TAUS, TrendPredictor, export_onnx
-from tfevents_io import MAX_ABS_VALUE, _load_run_dir  # noqa: F401 (MAX_ABS_VALUE: render_check)
+from tfevents_io import MAX_ABS_VALUE, _load_run_dir
 
 def set_seed(seed: int) -> None:
     random.seed(seed)
@@ -320,6 +320,12 @@ def split_series(
     return train, val
 
 
+def _range_or_std(v: np.ndarray) -> float:
+    """p90 - p10, falling back to the population std; 0.0 if both vanish."""
+    p90, p10 = np.percentile(v, [90.0, 10.0])
+    return float(p90 - p10) or float(np.std(v))
+
+
 def instance_norm_scale(values: np.ndarray) -> float:
     """Scale of the instance-normalization frame.
 
@@ -332,13 +338,8 @@ def instance_norm_scale(values: np.ndarray) -> float:
     the range is 0 (a majority-plateau prefix, whose p90 and p10
     sit on the same level), then 1.0 for a constant prefix.
     """
-    p90, p10 = np.percentile(values, [90.0, 10.0])
-    scale = float(p90 - p10)
-    if scale == 0.0:
-        scale = float(np.std(values))
-    if scale == 0.0:
-        scale = 1.0
-    return scale
+    scale = _range_or_std(values)
+    return scale if scale else 1.0
 
 
 ORIGIN_SCALE_WINDOW = 512
@@ -353,14 +354,7 @@ def origin_scale(values: np.ndarray) -> tuple[float, float]:
     full-prefix mean; per-patch causal frames are unchanged.
     """
     glob = instance_norm_scale(values)
-    w = values[-ORIGIN_SCALE_WINDOW:]
-    p90, p10 = np.percentile(w, [90.0, 10.0])
-    loc = float(p90 - p10)
-    if loc == 0.0:
-        loc = float(np.std(w))
-    if loc == 0.0:
-        loc = glob
-    return loc, glob
+    return (_range_or_std(values[-ORIGIN_SCALE_WINDOW:]) or glob), glob
 
 
 # ---------------------------------------------------------------------------
@@ -1110,6 +1104,12 @@ RENDER_TAGS = (
 )
 
 
+def build_model(args) -> TrendPredictor:
+    return TrendPredictor(
+        patch_size=args.patch_size, max_patches=args.max_patches, d_model=args.d_model
+    )
+
+
 def _render_best(args, state, out_dir: Path, epoch: int, best_val: float, cache: dict) -> None:
     """Render the report series with the current best weights via a temp ONNX."""
     # lazy: render_check imports train
@@ -1125,11 +1125,7 @@ def _render_best(args, state, out_dir: Path, epoch: int, best_val: float, cache:
     if "series" not in cache:  # parse once per process
         cache["series"] = {tag: v for _, tag, v in load_series(Path(args.render_data_dir))[0]}
     # fresh CPU copy: exporting the training model would move it off the GPU
-    m = TrendPredictor(
-        patch_size=args.patch_size, in_channels=2, max_patches=args.max_patches,
-        d_model=args.d_model, n_heads=8, n_layers=5, ffn_mult=2,
-        num_chunks=NUM_CHUNKS, dropout=0.1,
-    )
+    m = build_model(args)
     m.load_state_dict({k: v.cpu() for k, v in state.items()})
     with tempfile.TemporaryDirectory() as tmp:
         onnx_tmp = Path(tmp) / "render.onnx"
@@ -1245,17 +1241,7 @@ def train(args: argparse.Namespace) -> None:
         sampler=EpochSampler(val_dataset.steps, fixed_epoch=0),
         **loader_kw,
     )
-    model = TrendPredictor(
-        patch_size=args.patch_size,
-        in_channels=2,
-        max_patches=args.max_patches,
-        d_model=args.d_model,
-        n_heads=8,
-        n_layers=5,
-        ffn_mult=2,
-        num_chunks=NUM_CHUNKS,
-        dropout=0.1,
-    ).to(device)
+    model = build_model(args).to(device)
     # Compiled view for training/eval only. The raw module stays the
     # source for the optimizer, checkpoints and ONNX export. The loss
     # calls encode_all (not forward) on the encoder, so that method is
@@ -1413,7 +1399,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--anchor-tail-prob", type=float, default=0.2)
     parser.add_argument("--val-ratio", type=float, default=0.2)
-    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument(
         "--patience", type=int, default=5, help="Early stopping patience (0 to disable)"
     )

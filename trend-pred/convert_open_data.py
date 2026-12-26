@@ -388,12 +388,14 @@ def convert_taskset() -> dict:
 
 def stats_for(logdir: Path) -> dict:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from train import load_tfevents_grouped
+    from train import load_tfevents_series
 
-    grouped = load_tfevents_grouped(logdir, min_length=0)
-    lens = [len(s) for series in grouped.values() for s in series]
-    if not lens:
-        return {"files": len(grouped), "series": 0}
+    try:
+        series, ids = load_tfevents_series(logdir, min_length=0)
+    except ValueError:  # loader raises when nothing is found
+        return {"files": 0, "series": 0}
+    grouped = {i[0] for i in ids}  # run dirs
+    lens = [len(s) for s in series]
     a = np.array(lens)
     return {
         "files": len(grouped),

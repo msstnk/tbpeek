@@ -9,6 +9,9 @@ dependencies = [
     "tensorboard",
     "onnx",
     "onnxscript",
+    "onnxruntime",
+    "matplotlib",
+    "numba",
 ]
 
 [build-system]
