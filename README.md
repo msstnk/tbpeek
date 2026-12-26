@@ -63,6 +63,14 @@ The 🤖 toggle on a tag card predicts where the Base Run's curve goes next: the
 python -m unittest discover -s tests -v
 ```
 
+Frontend unit tests (Node 22 or newer, no packages to install):
+
+```bash
+node --test 'tests/js/*.test.mjs'
+```
+
+The frontend is plain ES modules in `app/static/js/`, served as is with no build step.
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
@@ -71,6 +79,4 @@ Apache License 2.0 — see [LICENSE](LICENSE).
 
 Planned work, in no particular order:
 
-- **Object-oriented restructuring**: the frontend is a single IIFE in `app/static/app.js`; split it into classes/modules per concern (cards, charts, state, forecast).
-- **Code refactoring**: reduce duplication between the tag-card, view-card, and detail-chart render paths, which currently implement axis scaling and tooltips separately.
-- **Tests**: grow the suite beyond the current backend tests — frontend logic (forecast preprocessing, axis scaling) is currently verified ad hoc and should get permanent unit tests, and restructure components around dependency injection so they can be tested in isolation.
+- **Tests**: add DOM-level tests for the frontend classes (cards, sheets, polling); unit tests currently cover the pure logic, the state store, and (by constructor injection) the loader and forecaster.

@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.models import (
     HealthResponse,
@@ -22,7 +23,15 @@ from app.store import LogStore
 
 STATIC_DIR = Path(__file__).parent / "static"
 MODEL_PATH = Path(__file__).resolve().parent / "assets" / "trend_predictor.onnx"
-REFINER_MODEL_PATH = Path(__file__).resolve().parent / "assets" / "trend_refiner.onnx"
+
+
+class _RevalidatedStaticFiles(StaticFiles):
+    """Make browsers revalidate, so an upgrade never mixes old and new modules."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 def create_app(
@@ -46,13 +55,17 @@ def create_app(
         redoc_url=None,
     )
     app.state.store = store
+    app.mount("/js", _RevalidatedStaticFiles(directory=STATIC_DIR / "js"), name="js")
 
     @app.get("/", response_class=HTMLResponse)
     def serve_index() -> HTMLResponse:
         html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         css = (STATIC_DIR / "app.css").read_text(encoding="utf-8")
-        js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
-        html = html.replace("/*__APP_CSS__*/", css).replace("/*__APP_JS__*/", js)
+        try:
+            model_ts = str(int(MODEL_PATH.stat().st_mtime))
+        except OSError:
+            model_ts = "0"
+        html = html.replace("__TREND_MODEL_TS__", model_ts).replace("/*__APP_CSS__*/", css)
         return HTMLResponse(
             content=html,
             headers={"Cache-Control": "no-cache"},
@@ -91,14 +104,6 @@ def create_app(
     def get_forecast_model() -> FileResponse:
         return FileResponse(
             MODEL_PATH,
-            media_type="application/octet-stream",
-            headers={"Cache-Control": "public, max-age=86400"},
-        )
-
-    @app.get("/trend_refiner.onnx")
-    def get_refiner_model() -> FileResponse:
-        return FileResponse(
-            REFINER_MODEL_PATH,
             media_type="application/octet-stream",
             headers={"Cache-Control": "public, max-age=86400"},
         )

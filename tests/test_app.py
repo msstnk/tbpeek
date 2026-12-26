@@ -252,11 +252,23 @@ class TestTensorBoardMobileViewer(unittest.TestCase):
             self.assertIn("Outliers", html)  # button cycles: Outliers: Off / Base / All (#11)
             self.assertIn("Base Range", html)
             self.assertIn("Global", html)
-            self.assertIn("sliderPosToEma", html)
-            self.assertIn("computeYBoundsForXWindow", html)
-            self.assertIn("dz_y_sl", html)
-            self.assertIn("makeCardKey", html)
+            self.assertIn('<script type="module" src="/js/main.js">', html)
+            self.assertNotIn("__TREND_MODEL_TS__", html)
+            self.assertRegex(html, r'data-trend-model-ts="\d+"')
             self.assertIsNone(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", html))
+
+            static_js = Path(__file__).parent.parent / "app" / "static" / "js"
+            modules = sorted(p.name for p in static_js.glob("*.js"))
+            self.assertIn("main.js", modules)
+            for name in modules:
+                r_js = client.get(f"/js/{name}")
+                self.assertEqual(r_js.status_code, 200, name)
+                self.assertIn("javascript", r_js.headers["content-type"])
+                self.assertEqual(r_js.headers["cache-control"], "no-cache")
+                self.assertIsNone(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", r_js.text), name)
+                # every relative import must resolve to a served module
+                for target in re.findall(r'from "\./([^"]+)"', r_js.text):
+                    self.assertIn(target, modules, f"{name} imports {target}")
 
             r_health = client.get("/api/health")
             self.assertEqual(r_health.status_code, 200)

@@ -3,14 +3,14 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<title>TensorBoard Mobile Viewer</title>
+<title>tbpeek scalar view</title>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5.6.0/dist/echarts.min.js" integrity="sha384-pPi0zxBAoDu6+JXW/C68UZLvBUUtU+7zonhif43rqj7pxsGyqyqzcian2Rj37Rss" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.js" integrity="sha384-epp8GDQUoLKx5qHa6SoDHKv7fSHILsEYk4uEsHdPRBztXEIVWCe/lhhrQJUBMZcf" crossorigin="anonymous"></script>
 <style>
 /*__APP_CSS__*/
 </style>
 </head>
-<body>
+<body data-trend-model-ts="__TREND_MODEL_TS__">
 
 <header class="global-bar">
   <div class="global-bar-inner">
@@ -23,9 +23,18 @@
         <span class="chip-label">Global</span>
         <span id="globalChipText" class="chip-value">0</span>
       </button>
-      <button id="globalResetBtn" class="btn btn-danger" type="button" title="Reset all">Reset</button>
-      <button id="autoRefreshBtn" class="btn btn-toggle-on auto-btn" type="button" aria-pressed="true"><span id="autoLabel">Auto</span><span id="pollProgress" class="poll-progress" title="Time until next auto reload"><span id="pollProgressFill" class="poll-progress-fill"></span></span></button>
-      <button id="reloadBtn" class="btn" type="button" title="Reload runs, tags and visible series now">Reload</button>
+      <details id="appMenu" class="app-menu">
+        <summary class="btn" aria-label="Menu" title="Menu">☰</summary>
+        <div class="app-menu-list">
+          <button id="autoRefreshBtn" class="btn btn-toggle-on auto-btn" type="button" aria-pressed="true"><span id="autoLabel">Auto</span><span id="pollProgress" class="poll-progress" title="Time until next auto reload"><span id="pollProgressFill" class="poll-progress-fill"></span></span></button>
+          <button id="reloadBtn" class="btn" type="button" title="Reload runs, tags and visible series now">Reload</button>
+          <button id="newViewBtn" class="btn" type="button">+ View</button>
+          <button id="expandAllBtn" class="btn" type="button">Expand All</button>
+          <button id="collapseAllBtn" class="btn" type="button">Collapse All</button>
+          <button id="settingsBtn" class="btn" type="button">⚙ Settings</button>
+          <button id="globalResetBtn" class="btn btn-danger" type="button" title="Reset all">Reset</button>
+        </div>
+      </details>
     </div>
     <div class="bar-row-wrap">
       <input id="tagSearchInput" class="search-input" type="search" placeholder="Search tags..." autocomplete="off">
@@ -46,9 +55,11 @@
 
 <main class="main">
   <div class="status-bar">
-    <span id="statusSummary">Loading...</span>
-    <div class="status-actions">
-      <button id="newViewBtn" class="link-btn" type="button">+ View</button>
+    <div class="status-line">
+      <span id="statusSummary">Loading...</span>
+      <span id="lastUpdated" class="mono"></span>
+    </div>
+    <div class="status-line">
       <label class="tag-filter-label" for="tagFilterSelect">Filter:
         <select id="tagFilterSelect" class="tag-filter-select">
           <option value="any">Any run</option>
@@ -56,9 +67,6 @@
           <option value="none">No filter</option>
         </select>
       </label>
-      <button id="expandAllBtn" class="link-btn" type="button">Expand All</button>
-      <button id="collapseAllBtn" class="link-btn" type="button">Collapse All</button>
-      <span id="lastUpdated" class="mono"></span>
     </div>
   </div>
   <div id="cardList"></div>
@@ -70,7 +78,10 @@
     <div class="sheet-header">
       <div class="sheet-title-row">
         <h2 id="runSheetTitle" class="sheet-title">Select Runs</h2>
-        <span id="runSheetCount" class="sheet-hint mono"></span>
+        <span class="sheet-count">
+          <span id="runSheetCount" class="sheet-hint mono"></span>
+          <button id="runSheetClear" class="link-btn" type="button">Clear</button>
+        </span>
       </div>
       <div id="runSheetHint" class="sheet-hint"></div>
       <input id="runSheetSearch" class="search-input" type="search" placeholder="Filter runs..." autocomplete="off">
@@ -94,6 +105,20 @@
     <div class="sheet-footer">
       <button id="resetSheetCancel" class="btn" type="button">Cancel</button>
       <button id="resetSheetConfirm" class="btn btn-danger-solid" type="button">Reset All</button>
+    </div>
+  </div>
+</div>
+
+<!-- Display Settings Bottom Sheet -->
+<div id="settingsSheetBackdrop" class="sheet-backdrop" role="dialog" aria-modal="true" aria-label="Settings">
+  <div class="sheet">
+    <div class="sheet-header">
+      <h2 class="sheet-title">Settings</h2>
+    </div>
+    <div id="settingsList" class="sheet-list"></div>
+    <div class="sheet-footer">
+      <button id="settingsDefaults" class="btn" type="button">Reset to defaults</button>
+      <button id="settingsClose" class="btn btn-primary" type="button">Close</button>
     </div>
   </div>
 </div>
@@ -177,8 +202,6 @@
   <div id="detailChart" class="detail-chart"></div>
 </div>
 
-<script>
-/*__APP_JS__*/
-</script>
+<script type="module" src="/js/main.js"></script>
 </body>
 </html>
