@@ -1411,7 +1411,7 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated substring filter for tags (empty=all)",
     )
     parser.add_argument("--patch-size", type=int, default=32)
-    parser.add_argument("--d-model", type=int, default=128)
+    parser.add_argument("--d-model", type=int, default=64)
     parser.add_argument("--limit-val-steps", type=int, default=0)
     parser.add_argument("--max-patches", type=int, default=256)
     parser.add_argument("--packed-rows", type=int, default=128)
@@ -1420,7 +1420,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--ramp-prob",
         type=float,
-        default=0.25,
+        default=0.2,
         help="per-segment probability of a linear ramp "
         "augmentation (packed training only)",
     )
@@ -1434,9 +1434,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--val-ratio", type=float, default=0.2)
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument(
-        "--patience", type=int, default=0, help="Early stopping patience (0 to disable)"
+        "--patience", type=int, default=5, help="Early stopping patience (0 to disable)"
     )
-    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -1464,8 +1464,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--render-data-dir",
         type=str,
-        default="samples",
-        help="tfevents dir for per-best renders ('' disables)",
+        default="",
+        help="tfevents dir for per-best renders (empty = no renders)",
     )
     parser.add_argument("--render-tags", type=str, default=RENDER_TAGS)
     return parser.parse_args()

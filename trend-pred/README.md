@@ -32,14 +32,58 @@ uv sync --no-install-project
 - Each epoch logs train / val loss, the median L1 (mean |L_c − Q50|), mean Sigma (frame units), and the validation coverage P(L_c ≤ Q(τ)) for each of the 9 τ (target: τ itself).
 - The best checkpoint (by validation loss) is exported to `trend_predictor.onnx` in `--output-dir`. ONNX inputs: `x, mask, last_idx, in_steps, horizon_steps, log_scale_ratio`; output: `q`.
 
-### Flags (defaults)
+### Tiny model (default: `--d-model 64`)
 
-| Group | Flags |
-|---|---|
-| Data | `--logs-dir` (required), `--tags` (substring filter), `--val-ratio` 0.2, `--load-workers` 0 (auto), `--max-scalars-per-tag` 0 (all), `--no-cache` |
-| Model | `--patch-size` 32, `--max-patches` 256, `--d-model` 128 |
-| Sampling | `--packed-rows` 128, `--packed-positions` 24576, `--anchor-head-prob` 0.2, `--anchor-tail-prob` 0.2, `--ramp-prob` 0.25, `--ramp-max` 2.0 |
-| Run | `--output-dir` ./outputs, `--epochs` 30, `--lr` 3e-4, `--patience` 0 (off), `--num-workers` 4, `--seed` 42, `--limit-val-steps` 0, `--no-compile` |
+253,156 parameters (5 blocks, 8 heads, SwiGLU FFN ×2, RMSNorm, no biases except `cond_proj` and the head output). Structure (`print(model)`, d_model = 64):
+
+```
+TrendPredictor(
+  (patch_embed): Linear(64 -> 64)                  # 32 points x 2 channels
+  (embed_dropout): Dropout(p=0.1)
+  (blocks): 5 x TransformerBlock(
+    (norm1): RMSNorm
+    (attn): CausalSelfAttention(qkv: Linear(64 -> 192), out_proj: Linear(64 -> 64), dropout 0.1)
+    (norm2): RMSNorm
+    (ffn): SwiGLU(w_gate/w_up: Linear(64 -> 128), w_down: Linear(128 -> 64), dropout 0.1)
+  )
+  (cond_proj): Linear(3 -> 64, bias)               # log in_steps, log horizon, log scale ratio
+  (head): PredictionHead(
+    (norm): RMSNorm
+    (swiglu): SwiGLU(64 -> 128 -> 64)
+    (proj): Linear(64 -> 36, bias)                 # 4 chunks x 9 quantiles
+  )
+)
+```
+
+### `train.py` options
+
+| Option | Default | Description |
+|---|---|---|
+| `--logs-dir` | (required) | root scanned recursively for `events.out.tfevents.*` |
+| `--output-dir` | `./outputs` | checkpoint, ONNX and render PNGs |
+| `--tags` | `""` (all) | comma-separated substring filter for tags |
+| `--val-ratio` | 0.2 | validation share (split by run, by series if one run) |
+| `--load-workers` | 0 (auto) | processes for parsing tfevents |
+| `--max-scalars-per-tag` | 0 (all) | cap per series, for memory |
+| `--no-cache` | off | disable the series cache in `data/.cache/` |
+| `--patch-size` | 32 | points per patch |
+| `--max-patches` | 256 | max patches per series |
+| `--d-model` | 64 | model width |
+| `--packed-rows` | 128 | rows per packed batch |
+| `--packed-positions` | 24576 | supervised positions kept per step |
+| `--anchor-head-prob` | 0.2 | segment-start head anchor probability |
+| `--anchor-tail-prob` | 0.2 | segment-start tail anchor probability |
+| `--ramp-prob` | 0.2 | per-segment linear-ramp augmentation probability |
+| `--ramp-max` | 2.0 | ramp delta ~ U(±ramp-max × scale) |
+| `--epochs` | 30 | epochs |
+| `--lr` | 1e-4 | learning rate (cosine decay) |
+| `--patience` | 5 | early-stopping patience (0 = off) |
+| `--num-workers` | 4 | DataLoader workers |
+| `--seed` | 42 | random seed |
+| `--limit-val-steps` | 0 (all) | cap validation steps |
+| `--no-compile` | off | skip `torch.compile` (debugging) |
+| `--render-data-dir` | `""` (off) | tfevents dir; when set, every new best val renders the series below to `<output-dir>/epXXX_renderXX.png` via a temporary ONNX (failures only warn) |
+| `--render-tags` | `lora_rank/hlora_k99/L10_up,lora_rank/vlora_k99/L1_up,lora_rank/hlora_k99/L1_down,val/mor_aux_mae,val/bpb` | exact tags rendered, in order (the index is the `renderXX` number); missing tags are skipped |
 
 ## Render check
 
@@ -47,7 +91,16 @@ uv sync --no-install-project
 .venv/bin/python render_check.py --encoder outputs/trend_predictor.onnx --data-dir samples --out-dir renders
 ```
 
-Runs the exported model on series read straight from tfevents files and writes one PNG per series (history, true future, the 4-chunk Q50 centre line, and the centre ± Sigma band), with the ±Sigma point coverage of the true future. Optional: `--tags`.
+Runs the exported model on series read straight from tfevents files and writes one PNG per series (history, true future, the 4-chunk Q50 centre line, and the centre ± Sigma band), with the ±Sigma point coverage of the true future.
+
+### `render_check.py` options
+
+| Option | Default | Description |
+|---|---|---|
+| `--encoder` | (required) | encoder ONNX path (output `q`) |
+| `--data-dir` | `samples/` next to the script | tfevents tree |
+| `--out-dir` | `renders/` in the current dir | PNG output dir |
+| `--tags` | all | only tags containing any of these substrings |
 
 ## Tests
 
