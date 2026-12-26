@@ -137,8 +137,10 @@ row-count shards left most workers idle at the tail).
   (incl. cifar10-valid), CIFAR-100 and ImageNet16-120.
 - Downloaded: the official v1.0 benchmark file
   `NAS-Bench-201-v1_0-e61699.pth` (2,284,164,798 bytes) via the
-  figshare private link published in the naszilla README
-  (https://github.com/naszilla/naszilla), plus the LAPT
+  Google Drive mirror (file id `1SKW0Cu0u8-gb18zDpaAGi0f74UdXeGKs`;
+  originally the figshare private link published in the naszilla
+  README, https://github.com/naszilla/naszilla; the sha256 pinned in
+  `convert_curve_datasets.py` is the same for both), plus the LAPT
   repository's `nasbench201_*.json` files (final metrics only,
   no curves; unused).
 - Safety path (plain `torch.load` was rejected because

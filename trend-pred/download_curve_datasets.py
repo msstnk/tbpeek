@@ -6,8 +6,8 @@ Sources (see curve_datasets.md for details and licences):
               (native tfevents, 47 runs)
   pd1         Google Research PD1 tarball (JSONL trial results)
   lcbench     LCBench data_2k_lw.zip from figshare (article 11662422)
-  nasbench201 NAS-Bench-201 v1.0 benchmark .pth via the figshare
-              private link published in the naszilla README
+  nasbench201 NAS-Bench-201 v1.0 benchmark .pth via a Google
+              Drive mirror (sha256 pinned in convert_curve_datasets.py)
   taskset     TaskSet npz files from the public GCS bucket
               gs://task_set_data/task_set_data/ (bounded subset)
 
@@ -116,8 +116,9 @@ def lcbench() -> None:
 def nasbench201() -> None:
     raw = ROOT / "nasbench201" / "raw"
     curl(
-        "https://ndownloader.figshare.com/files/25506206"
-        "?private_link=7d47bf57803227af4909",
+        # Google Drive mirror (confirm=t skips the large-file virus-scan page)
+        "https://drive.usercontent.google.com/download"
+        "?id=1SKW0Cu0u8-gb18zDpaAGi0f74UdXeGKs&export=download&confirm=t",
         raw / "NAS-Bench-201-v1_0-e61699.pth",
         min_size=2_000_000_000,
     )
