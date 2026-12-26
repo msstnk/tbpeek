@@ -29,6 +29,7 @@ A stats-only pass over an existing tfevents dir can be run with:
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import math
 import sys
@@ -246,15 +247,20 @@ NB201_METRIC_SUFFIXES = ("_acc1es", "_losses")
 NB201_SEEDS = (888,)
 
 
+# sha256 of the audited NAS-Bench-201 .pth (2,284,164,798 bytes)
+NB201_SHA256 = "b6ff2736ca5c1c5b0c5304e7bfa1c0ee004c261d5d3a5a5a34b33298efa42886"
+
+
 def convert_nasbench201() -> dict:
     """Extract NAS-Bench-201 learning curves from the .pth.
 
     The file is a legacy torch.save pickle. An opcode-level scan
     (scan_pth.py) showed its main stream references exactly three
     globals -- numpy.core.multiarray.scalar, numpy.dtype and
-    _codecs.encode -- so it is loaded with an Unpickler whose
-    find_class allowlists exactly those three and refuses
-    everything else. Only the 'full' (200-epoch) regime is used.
+    _codecs.encode -- so, after checking the file's sha256 against the
+    audited one (NB201_SHA256; any other file is refused), it is
+    loaded with an Unpickler whose find_class allowlists exactly
+    those three and refuses everything else. Only the 'full' (200-epoch) regime is used.
     """
     import pickle
 
@@ -274,6 +280,14 @@ def convert_nasbench201() -> dict:
             raise pickle.UnpicklingError(f"persistent load not allowed: {pid!r}")
 
     src = ROOT / "nasbench201" / "raw" / "NAS-Bench-201-v1_0-e61699.pth"
+    # The allowlist above was derived from this exact file (scan_pth.py);
+    # any other bytes were never audited, so refuse them.
+    h = hashlib.sha256()
+    with open(src, "rb") as f:
+        while chunk := f.read(1 << 24):
+            h.update(chunk)
+    if h.hexdigest() != NB201_SHA256:
+        raise RuntimeError(f"{src}: sha256 {h.hexdigest()} != audited {NB201_SHA256}")
     out_base = ROOT / "nasbench201" / "tfevents"
     with open(src, "rb") as f:
         f.seek(15 + 6 + 116)  # legacy header streams (magic/protocol/sys_info)

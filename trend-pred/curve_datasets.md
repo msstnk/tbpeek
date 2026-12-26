@@ -155,6 +155,9 @@ row-count shards left most workers idle at the tail).
   Conversion therefore loads the file with an Unpickler whose
   `find_class` allowlists exactly those three globals and
   refuses everything else (`convert_curve_datasets.py nasbench201`).
+  The conversion first checks the file's sha256 against the audited
+  one (`NB201_SHA256`, `b6ff2736…efa42886`) and refuses any other
+  file; a different `.pth` needs a new scan and allowlist first.
 - Conversion: only the `full` (200-epoch) regime and seed 888
   (the only seed with complete coverage), metrics ending in
   `_acc1es` or `_losses` (train/valid/test; `_times` and
