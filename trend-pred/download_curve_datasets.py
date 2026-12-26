@@ -162,7 +162,6 @@ def taskset(max_bytes: int = 1_500_000_000) -> None:
 
 
 def main() -> None:
-    import urllib.parse  # noqa: F401  (used by taskset)
 
     sources = {
         "hudson": hudson,

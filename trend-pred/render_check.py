@@ -42,7 +42,7 @@ shorter than 20 points are skipped as too short to split.
 
 Usage:
     python render_check.py --encoder trend_predictor.onnx \
-        [--data-dir samples] [--out-dir renders] [--tags lora_rank Loss]
+        [--data-dir samples] [--out-dir renders] [--tags SUBSTR ...]
 """
 
 import argparse

@@ -371,8 +371,7 @@ def origin_scale(values: np.ndarray) -> tuple[float, float]:
 # sequential scans just like np.cumsum. The one deviation is the
 # population-std fallback (zero p90-p10 range), where np.std's
 # pairwise summation is approximated by a sequential two-pass sum;
-# measured differences are at the 1e-13 relative level (see
-# .local/verify_numba_cache.py).
+# measured differences are at the 1e-13 relative level.
 # ---------------------------------------------------------------------------
 
 try:

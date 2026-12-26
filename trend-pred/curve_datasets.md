@@ -1,6 +1,6 @@
 # Open learning-curve data for trend-pred
 
-Downloaded and converted on 2026-12-24. Everything lives under
+Everything lives under
 `data/curve_datasets/`; the raw downloads are kept next to the converted
 output so the conversion can be re-run or audited.
 
@@ -32,10 +32,9 @@ point `--logs-dir` at that source's directory (e.g.
 `data/curve_datasets/pd1/tfevents`); the loader groups series by the
 directory that contains the events file.
 
-Balance note: the open sources add far more short series than
-the in-house logs (see the stats table) and dominate the series
-pool under `--logs-dir data` even after the loader's sqrt(length)
-sampling weight. Treat source selection as a training decision,
+Balance note: the open sources are mostly short series (see the stats
+table) and dominate the series pool under `--logs-dir data`.
+Treat source selection as a training decision,
 not a default.
 
 ## Reproduction
@@ -153,7 +152,7 @@ row-count shards left most workers idle at the tail).
   `numpy.dtype`, `_codecs.encode` — with all 293,779 REDUCEs
   against those three and no other
   GLOBAL/STACK_GLOBAL/NEWOBJ/EXT opcodes. (fickling was tried
-  first but exhausted RAM building its AST, killed at ~28 GB.)
+  first but exhausted RAM building its AST.)
   Conversion therefore loads the file with an Unpickler whose
   `find_class` allowlists exactly those three globals and
   refuses everything else (`convert_curve_datasets.py nasbench201`).
@@ -171,19 +170,17 @@ row-count shards left most workers idle at the tail).
 ## Converted series statistics
 
 Measured with the project's own loader
-(`convert_curve_datasets.py --stats <dir>`), 2026-12-24:
+(`convert_curve_datasets.py --stats <dir>`):
 
 | source | files | series | points | len p50 | len p95 | len max | >=600 | >=1280 | >=6000 |
 |---|---|---|---|---|---|---|---|---|---|
-| in-house (data/, before) | 411 | 21,820 | 29.8M | — | — | 145,681 | 5,803+ | 3,645+ | 415+ |
 | hudson | 47 | 4,733 | 794,585 | 20 | 380 | 30,780 | 179 | 112 | 16 |
 | pd1 | 74 | 99,866 | 19,810,348 | 44 | 1,414 | 1,414 | 7,364 | 7,364 | 0 |
 | lcbench | 35 | 139,787 | 7,268,920 | 52 | 52 | 52 | 0 | 0 | 0 |
 | taskset | 30 | 30,000 | 1,530,000 | 51 | 51 | 51 | 0 | 0 | 0 |
 | nasbench201 | 72 | 249,318 | 49,863,336 | 200 | 200 | 200 | 0 | 0 | 0 |
 
-Open sources combined: 523,704 series / 79.3M points, ~2.7x the
-in-house points — but the bulk is short curves (lcbench +
+Open sources combined: 523,704 series / 79.3M points, but the bulk is short curves (lcbench +
 taskset: 169,787 series of <=52 points; nasbench201: 249,318 of
 exactly 200). Long-series supply barely grows: pd1 adds 7,364
 series of exactly 1,414 points and hudson 112 series >=1,280
@@ -191,6 +188,3 @@ series of exactly 1,414 points and hudson 112 series >=1,280
 run slightly below converter counts (e.g. pd1 99,942 written)
 because the loader drops series that become empty or
 duplicated.
-
-(+: train split only, from the sampling analysis; the in-house
-row counts train+val series.)
