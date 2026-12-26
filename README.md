@@ -12,30 +12,23 @@ tbpeek is a smartphone-native, lightweight server I built so I can check TensorB
 - **Python native**: a pure-Python streaming TFRecord + Event protobuf parser reads the logs — no TensorFlow required.
 - **TensorBoard-style tag grouping**: like TensorBoard, tags are grouped by `/` prefix (`val/`, `train/`, …) and collapsed by default. Favorite tags can be pinned to a group at the top.
 - **Views**: user-defined overlays that plot several tags on one card, with per-tag shared/own Y axes (up to 3) and solid/dashed styles.
-- **Run Selection**: a **Base Run** (the primary run everything is anchored to), **Global Runs** (shown across all tags), and per-tag **Compare** runs you can add tag by tag.
+- **Run Selection**: a **Base Run** (the primary run everything is anchored to), **Global Runs** (shown across all tags), and per-tag **Compare** runs you can add tag by tag. Each run's color can be picked there.
+- **Touch gestures**: pinch to zoom both axes, swipe with two fingers to zoom X or Y, and hold then drag to pan. Zooming keeps the Y axis where it was.
+- **Settings**: line widths, auto reload interval and more, from the ☰ menu; saved per device.
+- **Shareable URL**: the address bar carries the current view (`?session=…`).
 - **Continuous Relative Time**: unlike the original TensorBoard, Rel. Time does not honor each event's wall time — the axis is stitched from the series' own pace, so a run that was stopped and resumed still reads as one continuous curve.
 
 ## Requirements
 
 - Python 3.12+
 - A directory tree of TensorBoard event files (`events.out.tfevents.*`) to serve
-- For AI Prediction: a modern browser with WebAssembly (the model runs client-side via onnxruntime-web from CDN)
+- A modern browser with internet access: ECharts and onnxruntime-web are loaded from the jsDelivr CDN
+- For AI Prediction: WebAssembly (the model runs client-side)
 
 ## Usage
 
-With `uv`:
-
 ```bash
 uv run python -m app --logdir /path/to/logdir --port 8000 --host 0.0.0.0
-```
-
-Or with pip:
-
-```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-python -m app --logdir /path/to/logdir --port 8000 --host 0.0.0.0
 ```
 
 | Option | Required | Default | Description |
@@ -49,7 +42,7 @@ python -m app --logdir /path/to/logdir --port 8000 --host 0.0.0.0
 
 ## AI Prediction
 
-The 🤖 toggle on a tag card predicts where the Base Run's curve goes next: the next 25% of the series as four chunk means, drawn as a dashed line with a ±2σ band, with a power-law fit as fallback when the model cannot be loaded. Inference is client-side only; the server supplies raw points through `POST /api/raw-series`. The model file is `app/assets/trend_predictor.onnx`, and its training code lives in [`trend-pred/`](trend-pred/) — see [trend-pred/README.md](trend-pred/README.md) for the model, data pipeline, and training details.
+The 🤖 toggle on a tag card predicts where the Base Run's curve goes next: the next 25% of the series as four chunk means, drawn as a dashed line with ±1σ and ±2σ bands, with a power-law fit as fallback when the model cannot be loaded. Inference is client-side only; the server supplies raw points through `POST /api/raw-series`. The model file is `app/assets/trend_predictor.onnx`, and its training code lives in [`trend-pred/`](trend-pred/) — see [trend-pred/README.md](trend-pred/README.md) for the model, data pipeline, and training details.
 
 ## Security & Authentication
 
@@ -60,7 +53,7 @@ The 🤖 toggle on a tag card predicts where the Base Run's curve goes next: the
 ## Running Tests
 
 ```bash
-python -m unittest discover -s tests -v
+uv run python -m unittest discover -s tests -v
 ```
 
 Frontend unit tests (Node 22 or newer, no packages to install):
@@ -79,4 +72,4 @@ Apache License 2.0 — see [LICENSE](LICENSE).
 
 Planned work, in no particular order:
 
-- **Tests**: add DOM-level tests for the frontend classes (cards, sheets, polling); unit tests currently cover the pure logic, the state store, and (by constructor injection) the loader and forecaster.
+- **Tests**: add DOM-level tests for cards and sheets; unit tests currently cover the pure logic, the state store, gestures, and (by constructor injection) the loader and forecaster.

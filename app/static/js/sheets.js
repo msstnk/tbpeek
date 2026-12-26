@@ -118,7 +118,6 @@ export class RunSheet {
       info.className = "run-option-info";
       info.innerHTML = `
         <div class="run-option-top">
-          <span class="color-dot" style="background:${store.runColor(r.run)}"></span>
           <span class="run-option-name">${escapeHtml(r.run)}</span>
           ${badge}
         </div>
@@ -129,8 +128,22 @@ export class RunSheet {
         </div>
       `;
 
+      // Applies at once, like Reroll. Inside the label, but a click on a form
+      // control does not toggle the row's radio / checkbox.
+      const color = document.createElement("input");
+      color.type = "color";
+      color.className = "run-color";
+      color.value = store.runColor(r.run);
+      color.setAttribute("aria-label", `Color of ${r.run}`);
+      color.addEventListener("change", () => {
+        store.colorOverrides.set(r.run, color.value);
+        store.save();
+        this.app.renderCharts();
+      });
+
       label.appendChild(input);
       label.appendChild(info);
+      label.appendChild(color);
       frag.appendChild(label);
     }
 
