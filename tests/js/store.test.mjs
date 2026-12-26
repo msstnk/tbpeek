@@ -20,7 +20,7 @@ function fill(store) {
   store.globalRuns = ["old"];
   store.pinned = new Set(["val/loss"]);
   store.ema = 0.9;
-  store.views = [{ id: "v1", name: "損失", tags: ["val/loss"], ownAxes: [], dashedTags: [] }];
+  store.views = [{ id: "v1", name: "損失", tags: ["val/loss"], ownAxes: [] }];
   store.legendHidden.set("val/loss", new Set(["old"]));
   store.save();
 }
@@ -77,7 +77,7 @@ test("the compact URL keeps every piece of view state", () => {
   store.legendHidden.set("lr", new Set(["new,run"]));
   store.expandedGroups = new Set(["__pinned__", "__views__", "other"]);
   store.colorOverrides.set("old", "#ff0000");
-  store.views = [{ id: "v1", name: "損失; A,B", tags: [odd, "lr"], ownAxes: ["lr"], dashedTags: [odd] }];
+  store.views = [{ id: "v1", name: "損失; A,B", tags: [odd, "lr"], ownAxes: ["lr"] }];
   store.viewUi.set("v1", { xMode: "rel", heightScale: 2, legendExpanded: true, collapsed: false });
   store.viewHidden.set("v1", new Set(["lr\0old"]));
   store.save();
@@ -128,4 +128,18 @@ test("a compact link with tag names spelled out still loads", () => {
   store.load();
   assert.deepEqual([...store.legendExpanded], ["val/loss"]);
   assert.deepEqual([...store.collapsedTags], ["lr"]);
+});
+
+test("a run's line style survives the URL, and Auto clears it", () => {
+  const a = makeStore();
+  fill(a.store);
+  a.store.setLineStyle("old", "dashed", "2");
+  a.store.save();
+  const b = makeStore(a.location.search).store;
+  b.load();
+  assert.equal(b.lineType("old"), "dashed");
+  assert.equal(b.lineWidth("old"), 2);
+  b.setLineStyle("old", "solid", "");
+  assert.equal(b.lineStyles.size, 0);
+  assert.equal(b.lineType("old"), "solid");
 });

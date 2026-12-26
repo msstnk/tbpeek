@@ -85,6 +85,16 @@ export function formatElapsedHm(sec) {
   return `${m}m`;
 }
 
+// Average seconds per step over a series of [step, value, wall, rel] points; rel
+// skips the time a run was stopped
+export function formatSpeed(pts) {
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+  const sec = (last[3] - first[3]) / (last[0] - first[0]);
+  if (!Number.isFinite(sec) || sec <= 0) return "—";
+  return `${sec < 10 ? Number(sec.toPrecision(2)) : Math.round(sec)}sec`;
+}
+
 export function formatStep(step) {
   if (step === null || step === undefined) return "—";
   return Number(step).toLocaleString("en-US");

@@ -314,25 +314,6 @@ button, input, select {
   font-size: 11px;
 }
 
-.view-line-toggle {
-  background: none;
-  border: none;
-  cursor: pointer;
-  padding: 4px 2px;
-  display: inline-flex;
-  align-items: center;
-}
-
-.view-line-sample {
-  display: inline-block;
-  width: 26px;
-  border-top: 2px solid var(--text-muted);
-}
-
-.view-line-sample.dashed {
-  border-top-style: dashed;
-}
-
 .view-axis-mode {
   color: var(--text-muted);
   font-size: 11px;
@@ -1033,4 +1014,10 @@ button, input, select {
   border-radius: 8px;
   background: var(--surface);
   cursor: pointer;
+}
+
+.run-line-style {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
 }

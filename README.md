@@ -12,7 +12,7 @@ tbpeek is a smartphone-native, lightweight server I built so I can check TensorB
 - **Python native**: a pure-Python streaming TFRecord + Event protobuf parser reads the logs — no TensorFlow required.
 - **TensorBoard-style tag grouping**: like TensorBoard, tags are grouped by `/` prefix (`val/`, `train/`, …) and collapsed by default. Favorite tags can be pinned to a group at the top.
 - **Views**: user-defined overlays that plot several tags on one card, with per-tag shared/own Y axes (up to 3) and solid/dashed styles.
-- **Run Selection**: a **Base Run** (the primary run everything is anchored to), **Global Runs** (shown across all tags), and per-tag **Compare** runs you can add tag by tag. Each run's color can be picked there.
+- **Run Selection**: a **Base Run** (the primary run everything is anchored to), **Global Runs** (shown across all tags), and per-tag **Compare** runs you can add tag by tag. Each run's color, line type and width can be picked there.
 - **Touch gestures**: pinch to zoom both axes, swipe with two fingers to zoom X or Y, and hold then drag to pan. Zooming keeps the Y axis where it was.
 - **Settings**: line widths, auto reload interval and more, from the ☰ menu; saved per device.
 - **Shareable URL**: the address bar carries the current view (`?session=…`).

@@ -155,7 +155,7 @@ export class DetailModal extends ChartPanel {
         z: store.runZIndex(run),
         showSymbol: filtered.length === 1,
         symbolSize: 6,
-        lineStyle: { width: store.lineWidth(run), color },
+        lineStyle: { width: store.lineWidth(run), color, type: store.lineType(run) },
         itemStyle: { color },
         data
       });

@@ -8,11 +8,12 @@
 //   e=0.9 o=2 r=1 f=base EMA, outliers, Base Range, tag filter
 //   x=val,@p             expanded groups (@p = Pinned, @v = Views)
 //   c=1:ff0000           run color overrides
+//   s=1:d2               run line styles (d dashed, t dotted, then width)
 //   t=tag;flags;cmp;hid  one per tag: flags p(inned) c(ollapsed) l(egend)
 //                        f(orecast) m/x(1.5x/2x), compare and hidden runs.
 //                        Pinned tags come in pinned order.
-//   v=id;name;tags;own;dashed;flags;hidden
-//                        one per view; own/dashed index its tags, flags are
+//   v=id;name;tags;own;;flags;hidden
+//                        one per view; own indexes its tags, flags are
 //                        r(el) m/x l c, hidden is tag:run pairs
 //
 // Names made of A-Z a-z 0-9 _ . / - are written as they are; any other name is
@@ -79,6 +80,7 @@ export function encodeQuery(state) {
   if (state.tagFilter !== "any") add("f", state.tagFilter);
   add("x", state.expandedGroups.map(g => GROUP_ALIAS[g] || enc(g)).join(","));
   add("c", Object.entries(state.colorOverrides).map(([run, color]) => `${ref(run)}:${color.slice(1)}`).join(","));
+  add("s", Object.entries(state.lineStyles || {}).map(([run, code]) => `${ref(run)}:${code}`).join(","));
 
   const flagLists = [["p", state.pinned], ["c", state.collapsedTags], ["l", state.legendExpanded], ["f", state.forecastTags]];
   const tags = new Set([
@@ -102,7 +104,7 @@ export function encodeQuery(state) {
     const flags = (ui.xMode === "rel" ? "r" : "") + (HEIGHT_FLAG[ui.heightScale] || "") +
       (ui.legendExpanded ? "l" : "") + (ui.collapsed ? "c" : "");
     add("v", record([enc(view.id), enc(view.name), view.tags.map(nameId).join(","),
-      positions(view.ownAxes), positions(view.dashedTags), flags, hidden]));
+      positions(view.ownAxes), "", flags, hidden])); // 5th field: unused
   }
 
   if (runs.length > 0) out.unshift(`u=${runs.map(nameId).join(",")}`);
@@ -158,6 +160,10 @@ export function decodeQuery(search, runNames, tagNames) {
       const [i, color] = pair.split(":");
       return [run(i), `#${color}`];
     }).filter(([name]) => name !== undefined)),
+    lineStyles: Object.fromEntries(split(get("s")).map((pair) => {
+      const [i, code] = pair.split(":");
+      return [run(i), code];
+    }).filter(([name]) => name !== undefined)),
     views: [], viewUi: {}, viewHidden: {}
   };
 
@@ -174,11 +180,11 @@ export function decodeQuery(search, runNames, tagNames) {
   }
 
   for (const value of params.v || []) {
-    const [rawId, name = "", tagList, own, dashed, flags = "", hidden] = value.split(";");
+    const [rawId, name = "", tagList, own, , flags = "", hidden] = value.split(";");
     const id = dec(rawId);
     const tags = split(tagList).map(tagOf);
     const at = (s) => split(s).map(i => tags[Number(i)]).filter(t => t !== undefined);
-    state.views.push({ id, name: dec(name), tags, ownAxes: at(own), dashedTags: at(dashed) });
+    state.views.push({ id, name: dec(name), tags, ownAxes: at(own) });
     state.viewUi[id] = {
       xMode: flags.includes("r") ? "rel" : "step",
       heightScale: heightOf(flags),

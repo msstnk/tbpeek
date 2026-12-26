@@ -141,6 +141,8 @@ export class RunSheet {
         this.app.renderCharts();
       });
 
+      info.appendChild(this.lineControls(r.run));
+
       label.appendChild(input);
       label.appendChild(info);
       label.appendChild(color);
@@ -149,6 +151,34 @@ export class RunSheet {
 
     dom.runSheetList.innerHTML = "";
     dom.runSheetList.appendChild(frag);
+  }
+
+  // Line type and width of one run; like the color, applied at once
+  lineControls(run) {
+    const { store } = this.app;
+    const box = document.createElement("div");
+    box.className = "run-line-style";
+    const select = (name, value, options) => {
+      const el = document.createElement("select");
+      el.className = `tag-filter-select run-line-${name}`;
+      el.setAttribute("aria-label", `Line ${name} of ${run}`);
+      for (const [v, text] of options) {
+        el.appendChild(Object.assign(document.createElement("option"), { value: v, textContent: text }));
+      }
+      el.value = value;
+      box.appendChild(el);
+      return el;
+    };
+    const type = select("type", store.lineType(run),
+      [["solid", "Solid"], ["dashed", "Dashed"], ["dotted", "Dotted"]]);
+    const width = select("width", String(store.ownWidth(run) || ""),
+      [["", "Width: auto"], ...["1", "1.5", "2", "3", "4"].map(w => [w, `${w} px`])]);
+    box.addEventListener("change", () => {
+      store.setLineStyle(run, type.value, width.value);
+      store.save();
+      this.app.renderCharts();
+    });
+    return box;
   }
 
   // Reassign colors to the selected global runs, far apart from each other
@@ -319,7 +349,6 @@ export class ViewSheet {
         if (view.ownAxes.length + (hasShared ? 1 : 0) <= 3) break;
         view.ownAxes.pop();
       }
-      view.dashedTags = view.dashedTags.filter(t => tags.includes(t));
       store.save();
       this.close();
       cards.render();
@@ -340,7 +369,7 @@ export class ViewSheet {
     if (!tags || tags.length === 0) return;
     const name = dom.viewNameInput.value.trim() || tags.join(" + ");
     const id = `v${Date.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`;
-    store.views.push({ id, name, tags, ownAxes: [], dashedTags: [] });
+    store.views.push({ id, name, tags, ownAxes: [] });
     this.nameDraftTags = null;
     store.expandedGroups.add("__views__");
     store.save();

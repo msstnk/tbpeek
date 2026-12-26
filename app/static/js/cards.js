@@ -1,7 +1,7 @@
 // Chart cards in the main list: the shared card shell, per-tag and per-view
 // cards, and the grouped list that mounts them.
 import {
-  escapeHtml, formatElapsedHm, formatLatestValue, formatNumber, formatRelHm, formatStep, makeCardKey, seriesKey
+  escapeHtml, formatElapsedHm, formatLatestValue, formatNumber, formatRelHm, formatSpeed, formatStep, makeCardKey, seriesKey
 } from "./format.js";
 import {
   applyEMA, computeYBoundsForXWindow, frameAxes, nearestPointIndex, nearestPointValue
@@ -97,6 +97,7 @@ export class Card extends ChartPanel {
               <th class="num">Latest</th>
               <th class="num">Step@Base</th>
               <th class="num">Rel@Base</th>
+              <th class="num">sec/step</th>
             </tr>
           </thead>
           <tbody class="latest-tbody"></tbody>
@@ -208,11 +209,12 @@ export class Card extends ChartPanel {
     const pts = store.seriesCache.get(seriesKey(run, tag));
     const isBase = run === store.baseRun;
     const isGlobal = !isBase && store.globalRuns.includes(run);
-    let stepStr = "—", valStr = "—", stepAtBaseStr = "—", relAtBaseStr = "—";
+    let stepStr = "—", valStr = "—", stepAtBaseStr = "—", relAtBaseStr = "—", speedStr = "—";
 
     if (pts && pts.length > 0) {
       const last = pts[pts.length - 1];
       stepStr = formatStep(last[0]);
+      speedStr = formatSpeed(pts);
       valStr = `${formatLatestValue(last[1])} @ ${formatElapsedHm(last[3])}`;
       if (base.lastStep !== null) {
         const v = nearestPointValue(pts, base.lastStep, 0);
@@ -244,6 +246,7 @@ export class Card extends ChartPanel {
         <td class="num mono">${valStr}</td>
         <td class="num mono">${stepAtBaseStr}</td>
         <td class="num mono">${relAtBaseStr}</td>
+        <td class="num mono">${speedStr}</td>
       </tr>`;
   }
 
@@ -625,7 +628,7 @@ export class TagCard extends Card {
         showSymbol: data.length === 1,
         symbolSize: 5,
         smooth: false,
-        lineStyle: { width: store.lineWidth(run), color },
+        lineStyle: { width: store.lineWidth(run), color, type: store.lineType(run) },
         itemStyle: { color },
         emphasis: { focus: "none" },
         data
@@ -851,18 +854,8 @@ export class ViewCard extends Card {
     this.app.cards.renderViewCards();
   }
 
-  toggleDashed(tag) {
-    const view = this.view;
-    const idx = view.dashedTags.indexOf(tag);
-    if (idx >= 0) view.dashedTags.splice(idx, 1);
-    else view.dashedTags.push(tag);
-    this.app.store.save();
-    this.render();
-  }
-
-  // Tag list (above the legend): name toggles the axis mode, the line
-  // sample toggles solid/dashed for that tag; scale text shows the
-  // effective Y range (the unified range, or the tag's own axis range).
+  // Tag list (above the legend): name toggles the axis mode, scale text shows
+  // the effective Y range (the unified range, or the tag's own axis range).
   renderTagList(perTag, boundsByTag, axisCount, ownSet) {
     const view = this.view;
     const listEl = this.$(".view-tag-list");
@@ -876,17 +869,11 @@ export class ViewCard extends Card {
       <div class="view-tag-row">
         <button type="button" class="view-tag-name" data-tag="${escapeHtml(e.tag)}" title="Toggle this tag between the shared axis and its own axis">${escapeHtml(e.tag)}</button>
         <span class="view-tag-scale mono">${scaleText}</span>
-        <button type="button" class="view-line-toggle" data-tag="${escapeHtml(e.tag)}" title="Toggle solid / dashed for this tag">
-          <span class="view-line-sample ${view.dashedTags.includes(e.tag) ? "dashed" : ""}"></span>
-        </button>
         ${modeText}
       </div>`;
     }).join("");
     listEl.querySelectorAll(".view-tag-name").forEach(btn => {
       btn.addEventListener("click", () => this.toggleTagAxis(btn.dataset.tag));
-    });
-    listEl.querySelectorAll(".view-line-toggle").forEach(btn => {
-      btn.addEventListener("click", () => this.toggleDashed(btn.dataset.tag));
     });
   }
 
@@ -929,7 +916,7 @@ export class ViewCard extends Card {
         // and earlier tags win ties across tags.
         const zVal = store.runZIndex(run) * 1000 - ti * 4;
         const color = store.runColor(run);
-        const lineType = view.dashedTags.includes(tag) ? "dashed" : "solid";
+        const lineType = store.lineType(run);
         if (run === baseRun && store.settings.halo) {
           series.push({ ...this.haloSeries(`${tag} :: ${run}`, zVal - 1, data), _tag: tag, yAxisIndex: 0 });
         }
@@ -998,7 +985,7 @@ export class ViewCard extends Card {
 
     // Legend: run rows grouped by tag
     this.$(".latest-tbody").innerHTML = perTag.map(e =>
-      `<tr class="legend-group-row"><td colspan="5">${escapeHtml(e.tag)}</td></tr>` +
+      `<tr class="legend-group-row"><td colspan="6">${escapeHtml(e.tag)}</td></tr>` +
       store.getDisplayedRuns(e.tag)
         .map(run => this.legendRow(run, e.tag, { hidden: isHidden(e.tag, run), base: e.base, dataTag: true }))
         .join("")

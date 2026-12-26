@@ -91,10 +91,11 @@ export class Store {
     this.legendHidden = new Map();    // tag -> Set(run)
     this.forecastTags = new Set();    // tag -> Base forecast line visible
     this.cardHeightScale = new Map(); // tag -> 1 | 1.5 | 2
-    this.views = [];                  // [{id, name, tags:[], ownAxes:[], dashedTags:[]}]
+    this.views = [];                  // [{id, name, tags:[], ownAxes:[]}]
     this.viewUi = new Map();          // viewId -> {xMode, heightScale, legendExpanded, collapsed}
     this.viewHidden = new Map();      // viewId -> Set of "tag\0run"
-    this.colorOverrides = new Map();  // run -> hex color (set by Reroll)
+    this.colorOverrides = new Map();  // run -> hex color (set by Reroll or the picker)
+    this.lineStyles = new Map();      // run -> "d" | "t" (dashed, dotted) + width, e.g. "d2"
   }
 
   series(run, tag) {
@@ -103,6 +104,22 @@ export class Store {
 
   runColor(runName) {
     return this.colorOverrides.get(runName) || hashColor(runName);
+  }
+
+  lineType(run) {
+    const code = this.lineStyles.get(run) || "";
+    return code[0] === "d" ? "dashed" : (code[0] === "t" ? "dotted" : "solid");
+  }
+
+  // Width picked for this run; null follows the role widths in Settings
+  ownWidth(run) {
+    return parseFloat((this.lineStyles.get(run) || "").replace(/^[dt]/, "")) || null;
+  }
+
+  setLineStyle(run, type, width) {
+    const code = (type === "dashed" ? "d" : (type === "dotted" ? "t" : "")) + (width || "");
+    if (code) this.lineStyles.set(run, code);
+    else this.lineStyles.delete(run);
   }
 
   getViewUi(viewId) {
@@ -168,6 +185,8 @@ export class Store {
   }
 
   lineWidth(run) {
+    const own = this.ownWidth(run);
+    if (own) return own;
     const { widthBase, widthGlobal, widthCompare } = this.settings;
     if (run === this.baseRun) return widthBase;
     return this.globalRuns.includes(run) ? widthGlobal : widthCompare;
@@ -257,6 +276,7 @@ export class Store {
       tagFilter: this.tagFilter,
       views: this.views,
       colorOverrides: colorOverridesObj,
+      lineStyles: Object.fromEntries(this.lineStyles),
       forecastTags: Array.from(this.forecastTags),
       legendExpanded: Array.from(this.legendExpanded),
       collapsedTags: Array.from(this.collapsedTags),
@@ -390,8 +410,7 @@ export class Store {
           tags: vTags,
           ownAxes: Array.isArray(v.ownAxes)
             ? v.ownAxes.filter(t => vTags.includes(t))
-            : (v.axisMode === "individual" ? [...vTags] : []),
-          dashedTags: Array.isArray(v.dashedTags) ? v.dashedTags.filter(t => vTags.includes(t)) : []
+            : (v.axisMode === "individual" ? [...vTags] : [])
         });
       }
     }
@@ -435,6 +454,10 @@ export class Store {
         const valid = list.filter(r => validRuns.has(r));
         if (valid.length > 0) this.legendHidden.set(tag, new Set(valid));
       }
+    }
+    this.lineStyles = new Map();
+    for (const [run, code] of Object.entries(raw?.lineStyles || {})) {
+      if (validRuns.has(run) && /^[dt]?([1-6](\.5)?)?$/.test(code) && code) this.lineStyles.set(run, code);
     }
     this.colorOverrides = new Map();
     if (raw && raw.colorOverrides && typeof raw.colorOverrides === "object") {
