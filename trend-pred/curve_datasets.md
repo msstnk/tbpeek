@@ -1,13 +1,13 @@
 # Open learning-curve data for trend-pred
 
 Downloaded and converted on 2026-12-24. Everything lives under
-`data/open/`; the raw downloads are kept next to the converted
+`data/curve_datasets/`; the raw downloads are kept next to the converted
 output so the conversion can be re-run or audited.
 
 ## Layout
 
 ```
-data/open/
+data/curve_datasets/
   hudson/                 native tfevents, no conversion needed
   pd1/
     raw/pd1.tar.gz        original tarball (240 MB)
@@ -29,7 +29,7 @@ data/open/
 `train.py --logs-dir data` picks up every `events.out.tfevents*`
 file under `data/` recursively. To train on a single source,
 point `--logs-dir` at that source's directory (e.g.
-`data/open/pd1/tfevents`); the loader groups series by the
+`data/curve_datasets/pd1/tfevents`); the loader groups series by the
 directory that contains the events file.
 
 Balance note: the open sources add far more short series than
@@ -41,13 +41,13 @@ not a default.
 ## Reproduction
 
 ```sh
-.venv/bin/python download_open_data.py            # all sources
-.venv/bin/python download_open_data.py pd1 hudson  # subset
-.venv/bin/python convert_open_data.py pd1 lcbench taskset
-.venv/bin/python convert_open_data.py --stats data/open/pd1/tfevents
+.venv/bin/python download_curve_datasets.py            # all sources
+.venv/bin/python download_curve_datasets.py pd1 hudson  # subset
+.venv/bin/python convert_curve_datasets.py pd1 lcbench taskset
+.venv/bin/python convert_curve_datasets.py --stats data/curve_datasets/pd1/tfevents
 ```
 
-`download_open_data.py` skips files that are already complete and
+`download_curve_datasets.py` skips files that are already complete and
 resumes partial big files with `curl -C -`. PD1 conversion packs
 shards by uncompressed byte size (row cost varies by >50x; fixed
 row-count shards left most workers idle at the tail).
@@ -79,7 +79,7 @@ row-count shards left most workers idle at the tail).
   (240,084,713 bytes), linked from
   https://github.com/google-research/hyperbo
 - Licence: CC BY 4.0 (per the tarball's README.txt / LICENSE).
-- Conversion (`convert_open_data.py pd1`): reads the four
+- Conversion (`convert_curve_datasets.py pd1`): reads the four
   `pd1_*_results.jsonl.gz` files. One series per (trial, metric)
   for the metrics `train/ce_loss`, `valid/ce_loss`,
   `train/error_rate`, `valid/error_rate`, using the row's
@@ -96,9 +96,9 @@ row-count shards left most workers idle at the tail).
   "LCBench" (TPAMI 2021).
 - Source: figshare project 74151, article 11662422
   (`data_2k_lw.zip`, 339,058,687 bytes); the download URL is
-  resolved through the figshare API in `download_open_data.py`.
+  resolved through the figshare API in `download_curve_datasets.py`.
 - Licence: CC BY 4.0.
-- Conversion (`convert_open_data.py lcbench`): parses
+- Conversion (`convert_curve_datasets.py lcbench`): parses
   `data_2k_lw.json` with Python's `json` module (the file
   contains bare `Infinity` literals from diverged
   configurations, which strict streaming parsers reject;
@@ -128,7 +128,7 @@ row-count shards left most workers idle at the tail).
 - Licence: TaskSet data is released by Google Research for
   research use; the CFBO bundle is a research mirror. No explicit
   licence file was present in the mirror.
-- Conversion (`convert_open_data.py taskset`): one series per
+- Conversion (`convert_curve_datasets.py taskset`): one series per
   (family, configuration, logged metric), grouped by family.
 
 ### NAS-Bench-201 — converted via restricted unpickling
@@ -154,7 +154,7 @@ row-count shards left most workers idle at the tail).
   first but exhausted RAM building its AST, killed at ~28 GB.)
   Conversion therefore loads the file with an Unpickler whose
   `find_class` allowlists exactly those three globals and
-  refuses everything else (`convert_open_data.py nasbench201`).
+  refuses everything else (`convert_curve_datasets.py nasbench201`).
 - Conversion: only the `full` (200-epoch) regime and seed 888
   (the only seed with complete coverage), metrics ending in
   `_acc1es` or `_losses` (train/valid/test; `_times` and
@@ -166,7 +166,7 @@ row-count shards left most workers idle at the tail).
 ## Converted series statistics
 
 Measured with the project's own loader
-(`convert_open_data.py --stats <dir>`), 2026-12-24:
+(`convert_curve_datasets.py --stats <dir>`), 2026-12-24:
 
 | source | files | series | points | len p50 | len p95 | len max | >=600 | >=1280 | >=6000 |
 |---|---|---|---|---|---|---|---|---|---|

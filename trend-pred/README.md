@@ -117,7 +117,7 @@ Training can also draw on public learning-curve datasets; thanks to their author
 - NAS-Bench-201 (Dong & Yang).
 - TaskSet (Google Research; released for research use, no explicit licence file in the CFBO mirror used).
 
-Sources, download/conversion methods and measured statistics live in [open_data.md](open_data.md).
+Sources, download/conversion methods and measured statistics live in [curve_datasets.md](curve_datasets.md).
 
 ## Use in tbpeek
 

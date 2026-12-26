@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Download the open learning-curve datasets into data/open/.
+"""Download the open learning-curve datasets into data/curve_datasets/.
 
-Sources (see open_data.md for details and licences):
+Sources (see curve_datasets.md for details and licences):
   hudson      Hugging Face dataset ASASLab/hudson-esplanade-tensorboard
               (native tfevents, 47 runs)
   pd1         Google Research PD1 tarball (JSONL trial results)
@@ -11,7 +11,7 @@ Sources (see open_data.md for details and licences):
   taskset     TaskSet npz files from the public GCS bucket
               gs://task_set_data/task_set_data/ (bounded subset)
 
-Usage: .venv/bin/python download_open_data.py [source ...]
+Usage: .venv/bin/python download_curve_datasets.py [source ...]
 With no arguments all sources are downloaded. Existing complete
 files are skipped; partial big files are resumed with curl -C -.
 """
@@ -27,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent / "data" / "open"
+ROOT = Path(__file__).resolve().parent / "data" / "curve_datasets"
 
 
 def log(msg: str) -> None:

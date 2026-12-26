@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Convert the open learning-curve datasets under data/open/ to
+"""Convert the open learning-curve datasets under data/curve_datasets/ to
 tfevents directories that train.py's loader can read directly.
 
 Layout produced (SummaryWriter dirs, chunked at 4,000 series):
-  data/open/pd1/tfevents/<dataset>_<model>_s<shard>_p<k>/
-  data/open/lcbench/tfevents/<dataset>_p<k>/
-  data/open/nasbench201/tfevents/w<worker>_p<k>/
-  data/open/taskset/tfevents/<family>_p<k>/
+  data/curve_datasets/pd1/tfevents/<dataset>_<model>_s<shard>_p<k>/
+  data/curve_datasets/lcbench/tfevents/<dataset>_p<k>/
+  data/curve_datasets/nasbench201/tfevents/w<worker>_p<k>/
+  data/curve_datasets/taskset/tfevents/<family>_p<k>/
 Hudson needs no conversion: its events files already live under
-data/open/hudson/.
+data/curve_datasets/hudson/.
 
-Series selection (kept deliberately small; see open_data.md):
+Series selection (kept deliberately small; see curve_datasets.md):
   pd1         metrics train/ce_loss, valid/ce_loss, train/error_rate,
               valid/error_rate; steps from the global_step column;
               non-finite points dropped, series kept at >= 20 points.
@@ -19,11 +19,11 @@ Series selection (kept deliberately small; see open_data.md):
               ending in _acc1es or _losses (train/valid/test).
   taskset     CFBO taskset_chosen.json curves (validation loss).
 
-Usage: .venv/bin/python convert_open_data.py [source ...]
+Usage: .venv/bin/python convert_curve_datasets.py [source ...]
 With no arguments, pd1 and lcbench are processed. Each source
 prints progress every chunk and a final series/length summary.
 A stats-only pass over an existing tfevents dir can be run with:
-  .venv/bin/python convert_open_data.py --stats data/open/pd1/tfevents
+  .venv/bin/python convert_curve_datasets.py --stats data/curve_datasets/pd1/tfevents
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ from pathlib import Path
 import numpy as np
 from torch.utils.tensorboard import SummaryWriter
 
-ROOT = Path(__file__).resolve().parent / "data" / "open"
+ROOT = Path(__file__).resolve().parent / "data" / "curve_datasets"
 MIN_LEN = 20
 CHUNK_SERIES = 4000
 
