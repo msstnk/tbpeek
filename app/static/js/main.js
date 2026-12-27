@@ -7,6 +7,7 @@ import { Forecaster } from "./forecast.js";
 import { CardList } from "./cards.js";
 import { DetailModal } from "./detail.js";
 import { ResetSheet, RunSheet, SettingsSheet, ViewSheet } from "./sheets.js";
+import { bindRunControls } from "./run-controls.js";
 import { DataLoader } from "./data-loader.js";
 import { hideTouchTip, isTouchTipOpen } from "./tooltip.js";
 
@@ -42,6 +43,13 @@ class App {
   renderCharts() {
     this.cards.renderVisible();
     if (this.detail.tag) this.detail.render();
+  }
+
+  // After a run's color, line style or visibility changed
+  refreshRuns() {
+    this.store.save();
+    this.renderCharts();
+    if (this.runSheet.isOpen()) this.runSheet.renderList();
   }
 
   syncEmaControls() {
@@ -187,6 +195,7 @@ class App {
     this.resetSheet.bind();
     this.settingsSheet.bind();
     this.detail.bind();
+    bindRunControls(this);
     this.bindWindow();
     this.loader.loadMetadata(true)
       .then(() => this.loader.startPolling())

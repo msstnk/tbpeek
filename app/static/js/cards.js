@@ -9,6 +9,7 @@ import {
 import { computeForecastPoints } from "./forecast.js";
 import { ChartPanel, FULL_ZOOM } from "./chart-panel.js";
 import { HEIGHT_SCALES } from "./store.js";
+import { runControls } from "./run-controls.js";
 
 const nextHeightScale = (cur) => HEIGHT_SCALES[(HEIGHT_SCALES.indexOf(cur) + 1) % HEIGHT_SCALES.length];
 
@@ -76,7 +77,7 @@ export class Card extends ChartPanel {
 
   $(selector) { return this.el.querySelector(selector); }
 
-  createShell({ className, collapsed, actions, beforeLegend = "", legendVisible, xMode, toolbarExtra = "" }) {
+  createShell({ className, collapsed, actions, legendVisible, xMode, toolbarExtra = "" }) {
     const zoomOn = this.zoomActive();
     const el = document.createElement("section");
     el.className = className;
@@ -87,7 +88,6 @@ export class Card extends ChartPanel {
         <div class="tag-title"></div>
         <div class="card-header-actions">${actions}</div>
       </div>
-      ${beforeLegend}
       <div class="latest-table-wrap${legendVisible ? "" : " legend-wrap-hidden"}">
         <table class="latest-table">
           <thead>
@@ -203,8 +203,8 @@ export class Card extends ChartPanel {
     };
   }
 
-  // One row of the latest-value table. dataTag adds data-tag (view cards).
-  legendRow(run, tag, { hidden, base, dataTag }) {
+  // One row of the latest-value table
+  legendRow(run, tag, base) {
     const store = this.app.store;
     const pts = store.seriesCache.get(seriesKey(run, tag));
     const isBase = run === store.baseRun;
@@ -232,12 +232,11 @@ export class Card extends ChartPanel {
     const badge = isBase
       ? '<span class="pill">Base</span>'
       : (isGlobal ? '<span class="pill pill-global">Global</span>' : "");
-    const tagAttr = dataTag ? ` data-tag="${escapeHtml(tag)}"` : "";
     return `
-      <tr class="${hidden ? "run-hidden" : ""}" data-run="${safeRun}"${tagAttr}>
+      <tr class="${store.hiddenRuns.has(run) ? "run-hidden" : ""}" data-run="${safeRun}">
         <td>
           <div class="run-cell">
-            <span class="color-dot" style="background:${store.runColor(run)}"></span>
+            ${runControls(store, run)}
             <span class="run-cell-name" title="${safeRun}">${safeRun}</span>
             ${badge}
           </div>
@@ -396,18 +395,6 @@ export class TagCard extends Card {
       toggle(store.forecastTags);
       store.save();
       rerender();
-    });
-
-    // #1: row click to toggle run visibility (event delegation on tbody)
-    on(".latest-tbody", (e) => {
-      const tr = e.target.closest("tr");
-      if (!tr || !tr.dataset.run) return;
-      const hidden = store.legendHidden.get(tag) || new Set();
-      if (hidden.has(tr.dataset.run)) hidden.delete(tr.dataset.run);
-      else hidden.add(tr.dataset.run);
-      store.legendHidden.set(tag, hidden);
-      store.save();
-      app.cards.renderForTag(tag);
     });
 
     on(".pin-btn", () => {
@@ -589,11 +576,11 @@ export class TagCard extends Card {
     const runs = store.getDisplayedRuns(tag);
     const baseRun = store.baseRun;
     const base = this.baseSummary(tag);
-    const hiddenSet = store.legendHidden.get(tag) || new Set();
+    const hiddenSet = store.hiddenRuns;
 
     // Latest value table (#6: Run / Step / Latest / Step@Base / Rel@Base)
     this.$(".latest-tbody").innerHTML = runs
-      .map(run => this.legendRow(run, tag, { hidden: hiddenSet.has(run), base }))
+      .map(run => this.legendRow(run, tag, base))
       .join("");
 
     const chartEl = this.prepareChart(store.cardHeightScale.get(tag) || 1);
@@ -620,7 +607,7 @@ export class TagCard extends Card {
 
       const zVal = store.runZIndex(run);
       const color = store.runColor(run);
-      if (run === baseRun && store.settings.halo) series.push(this.haloSeries(run, zVal - 1, data));
+      if (store.hasHalo(run)) series.push(this.haloSeries(run, zVal - 1, data));
       series.push({
         name: run,
         type: "line",
@@ -722,13 +709,6 @@ export class ViewCard extends Card {
   yAxisPatch(bounds) { return bounds.map(b => b ? { min: b.min, max: b.max } : {}); }
   seriesColor(s) { return this.app.store.runColor(s._run); }
 
-  initChart(el) {
-    super.initChart(el);
-    this.chart.on("click", (params) => {
-      if (params.componentType === "yAxis") this.toggleAxisMode();
-    });
-  }
-
   tooltipRows(lines, axisX, xMode) {
     const store = this.app.store;
     const rows = [];
@@ -753,7 +733,6 @@ export class ViewCard extends Card {
       collapsed: ui.collapsed,
       legendVisible: ui.legendExpanded,
       xMode: ui.xMode,
-      beforeLegend: '<div class="view-tag-list"></div>',
       actions: `
         <button type="button" class="icon-btn legend-toggle-btn${ui.legendExpanded ? " active" : ""}" aria-label="Toggle legend" title="Toggle legend">≡</button>
         <button type="button" class="icon-btn view-edit-btn" aria-label="Edit view" title="Edit view">✎</button>
@@ -792,15 +771,8 @@ export class ViewCard extends Card {
     });
 
     on(".latest-tbody", (e) => {
-      const tr = e.target.closest("tr");
-      if (!tr || !tr.dataset.run || !tr.dataset.tag) return;
-      let set = store.viewHidden.get(this.viewId);
-      if (!set) { set = new Set(); store.viewHidden.set(this.viewId, set); }
-      const key = tr.dataset.tag + "\0" + tr.dataset.run;
-      if (set.has(key)) set.delete(key);
-      else set.add(key);
-      this.render();
-      store.save();
+      const btn = e.target.closest("[data-axis]");
+      if (btn) this.setTagAxis(btn.dataset.tag, btn.dataset.axis);
     });
 
     for (const [mode, selector, other] of [["step", ".x-step-btn", ".x-rel-btn"], ["rel", ".x-rel-btn", ".x-step-btn"]]) {
@@ -817,64 +789,23 @@ export class ViewCard extends Card {
     this.bindZoomButtons();
   }
 
-  // Bulk toggle (chart Y-axis click): all tags on the shared axis, or every
-  // tag on its own axis (only when the view has at most 3 tags).
-  toggleAxisMode() {
+  setTagAxis(tag, axis) {
     const view = this.view;
     if (!view) return;
-    const own = new Set(view.ownAxes || []);
-    const allOwn = view.tags.length > 0 && view.tags.every(t => own.has(t));
-    if (allOwn) {
-      view.ownAxes = [];
-    } else {
-      if (view.tags.length > 3) return; // at most 3 axes in total
-      view.ownAxes = [...view.tags];
-    }
+    if (axis === "shared") delete view.axes[tag];
+    else view.axes[tag] = axis;
     this.app.store.save();
     this.app.cards.renderViewCards();
   }
 
-  // Per-tag toggle (tag-list name click): move one tag between the shared
-  // axis and its own axis. The total axis count is capped at 3.
-  toggleTagAxis(tag) {
-    const view = this.view;
-    if (!view) return;
-    const own = new Set(view.ownAxes || []);
-    if (own.has(tag)) {
-      own.delete(tag);
-    } else {
-      const ownAfter = new Set(own);
-      ownAfter.add(tag);
-      const hasShared = view.tags.some(t => !ownAfter.has(t));
-      if (ownAfter.size + (hasShared ? 1 : 0) > 3) return;
-      own.add(tag);
-    }
-    view.ownAxes = [...own];
-    this.app.store.save();
-    this.app.cards.renderViewCards();
-  }
-
-  // Tag list (above the legend): name toggles the axis mode, scale text shows
-  // the effective Y range (the unified range, or the tag's own axis range).
-  renderTagList(perTag, boundsByTag, axisCount, ownSet) {
-    const view = this.view;
-    const listEl = this.$(".view-tag-list");
-    listEl.innerHTML = perTag.map(e => {
-      const b = boundsByTag.get(e.tag);
-      const scaleText = b ? `${formatNumber(b.min)} – ${formatNumber(b.max)}` : "—";
-      const modeText = axisCount > 1
-        ? `<span class="view-axis-mode mono">${ownSet.has(e.tag) ? "own axis" : "shared axis"}</span>`
-        : "";
-      return `
-      <div class="view-tag-row">
-        <button type="button" class="view-tag-name" data-tag="${escapeHtml(e.tag)}" title="Toggle this tag between the shared axis and its own axis">${escapeHtml(e.tag)}</button>
-        <span class="view-tag-scale mono">${scaleText}</span>
-        ${modeText}
-      </div>`;
-    }).join("");
-    listEl.querySelectorAll(".view-tag-name").forEach(btn => {
-      btn.addEventListener("click", () => this.toggleTagAxis(btn.dataset.tag));
-    });
+  // Legend heading of one tag; its axis name is clicked to move to the next
+  tagHeading(tag) {
+    const axis = this.view.axes[tag] || "shared";
+    const next = { shared: "left", left: "right", right: "shared" }[axis];
+    const text = { shared: "Shared Axis", left: "Left Axis", right: "Right Axis" }[axis];
+    const t = escapeHtml(tag);
+    return `<tr class="legend-group-row"><td colspan="6">${t}` +
+      `<button type="button" class="axis-pick" data-tag="${t}" data-axis="${next}" title="Change the Y axis of ${t}">${text}</button></td></tr>`;
   }
 
   render() {
@@ -883,8 +814,7 @@ export class ViewCard extends Card {
     const store = this.app.store;
     const ui = this.ui;
     if (ui.collapsed) return;
-    const hidden = store.viewHidden.get(this.viewId) || new Set();
-    const isHidden = (tag, run) => hidden.has(tag + "\0" + run);
+    const isHidden = (run) => store.hiddenRuns.has(run);
     const baseRun = store.baseRun;
     const xMode = this.xMode();
     const zoomActive = this.zoomActive();
@@ -892,7 +822,7 @@ export class ViewCard extends Card {
 
     // Base Range clip uses the first tag as the basis
     const firstTag = view.tags[0];
-    const clip = this.cardClip(firstTag, xMode, (r) => isHidden(firstTag, r));
+    const clip = this.cardClip(firstTag, xMode, isHidden);
 
     const series = [];
     const perTag = [];
@@ -900,10 +830,10 @@ export class ViewCard extends Card {
 
     view.tags.forEach((tag, ti) => {
       const base = this.baseSummary(tag);
-      const baseHidden = baseRun ? isHidden(tag, baseRun) : false;
+      const baseHidden = baseRun ? isHidden(baseRun) : false;
       const entry = { tag, seriesList: [], base, baseLatestY: baseHidden ? null : base.latestY };
       for (const run of store.getDisplayedRuns(tag)) {
-        const isVisible = !isHidden(tag, run);
+        const isVisible = !isHidden(run);
         const data = this.plotData(run, tag, xMode, clip);
         entry.seriesList.push({ visible: isVisible, run, data });
         if (!isVisible) continue;
@@ -917,7 +847,7 @@ export class ViewCard extends Card {
         const zVal = store.runZIndex(run) * 1000 - ti * 4;
         const color = store.runColor(run);
         const lineType = store.lineType(run);
-        if (run === baseRun && store.settings.halo) {
+        if (store.hasHalo(run)) {
           series.push({ ...this.haloSeries(`${tag} :: ${run}`, zVal - 1, data), _tag: tag, yAxisIndex: 0 });
         }
         series.push({
@@ -957,38 +887,29 @@ export class ViewCard extends Card {
     const effXMin = clip.min !== null ? clip.min : (Number.isFinite(xMin) ? xMin : null);
     const effXMax = clip.max !== null ? clip.max : (Number.isFinite(xMax) ? xMax : null);
 
-    // Axis assignment: each tag uses the shared axis or its own axis.
-    const ownSet = new Set(view.ownAxes || []);
+    // Axis assignment: up to three axes, shared by the tags that picked them
     const axisGroups = [];
     const axisIndexByTag = new Map();
-    const sharedEntries = perTag.filter(e => !ownSet.has(e.tag));
-    if (sharedEntries.length > 0) {
+    for (const side of ["shared", "left", "right"]) {
+      const entries = perTag.filter(e => (view.axes[e.tag] || "shared") === side);
+      if (entries.length === 0) continue;
+      for (const e of entries) axisIndexByTag.set(e.tag, axisGroups.length);
       axisGroups.push({
-        key: "shared",
-        seriesList: sharedEntries.flatMap(e => e.seriesList),
-        baseLatestY: sharedEntries[0].baseLatestY
+        side,
+        key: entries.length === 1 ? entries[0].tag : side,
+        seriesList: entries.flatMap(e => e.seriesList),
+        baseLatestY: entries[0].baseLatestY
       });
-      for (const e of sharedEntries) axisIndexByTag.set(e.tag, 0);
-    }
-    for (const e of perTag) {
-      if (!ownSet.has(e.tag)) continue;
-      axisIndexByTag.set(e.tag, axisGroups.length);
-      axisGroups.push({ key: e.tag, seriesList: e.seriesList, baseLatestY: e.baseLatestY });
     }
     for (const s of series) s.yAxisIndex = axisIndexByTag.get(s._tag) || 0;
-    const { axes: axisBounds, shown } = this.yAxisBounds(axisGroups, effXMin, effXMax, xMode);
-    const boundsByTag = new Map(perTag.map(e => [e.tag, shown[axisIndexByTag.get(e.tag)] || null]));
+    const { axes: axisBounds } = this.yAxisBounds(axisGroups, effXMin, effXMax, xMode);
 
     this.dataCache = { xMin: effXMin, xMax: effXMax, axes: axisGroups };
 
-    this.renderTagList(perTag, boundsByTag, axisGroups.length, ownSet);
-
-    // Legend: run rows grouped by tag
+    // Legend: run rows under each tag's heading
     this.$(".latest-tbody").innerHTML = perTag.map(e =>
-      `<tr class="legend-group-row"><td colspan="6">${escapeHtml(e.tag)}</td></tr>` +
-      store.getDisplayedRuns(e.tag)
-        .map(run => this.legendRow(run, e.tag, { hidden: isHidden(e.tag, run), base: e.base, dataTag: true }))
-        .join("")
+      this.tagHeading(e.tag) +
+      store.getDisplayedRuns(e.tag).map(run => this.legendRow(run, e.tag, e.base)).join("")
     ).join("");
 
     const chartEl = this.prepareChart(ui.heightScale);
@@ -996,13 +917,20 @@ export class ViewCard extends Card {
 
     const lines = series.filter(s => !s.silent);
     const count = axisGroups.length;
+    // Shared goes on the left unless a Left axis is there, then outside it
+    const onSide = { left: 0, right: 0 };
+    const placed = axisGroups.map(g => g.side === "right" ? "right" : "left");
+    // Left takes the inner place
+    const offsets = [];
+    for (const i of [...axisGroups.keys()].sort((a, b) => (axisGroups[a].side === "shared") - (axisGroups[b].side === "shared"))) {
+      offsets[i] = 52 * onSide[placed[i]]++;
+    }
 
     const yAxes = axisGroups.map((g, i) => {
       const b = axisBounds[i];
       const ax = {
         type: "value",
         scale: true,
-        triggerEvent: true,
         axisLabel: this.yLabel(10),
         min: b ? b.min : undefined,
         max: b ? b.max : undefined,
@@ -1010,19 +938,21 @@ export class ViewCard extends Card {
       };
       if (count > 1) {
         ax.name = g.key;
+        // ECharts keeps the name of an offset axis at the grid edge: stack it above
+        ax.nameGap = offsets[i] ? 20 : 8;
         ax.nameTextStyle = { color: axisColor, fontSize: 10, fontFamily: "monospace" };
       }
-      if (i === 1) ax.position = "right";
-      if (i === 2) { ax.position = "right"; ax.offset = 52; }
+      ax.position = placed[i];
+      ax.offset = offsets[i];
       return ax;
     });
 
     this.apply({
       animation: false,
       grid: {
-        left: count >= 2 ? 58 : 50,
-        right: (count >= 3 ? 108 : (count === 2 ? 58 : (zoomActive ? 32 : 12))) + (zoomActive && count >= 2 ? 28 : 0),
-        top: count > 1 ? 22 : 10,
+        left: (count > 1 ? 58 : 50) + (onSide.left > 1 ? 52 : 0),
+        right: onSide.right ? 58 + (onSide.right - 1) * 52 + (zoomActive ? 28 : 0) : (zoomActive ? 32 : 12),
+        top: count > 1 ? (offsets.some(Boolean) ? 34 : 22) : 10,
         bottom: zoomActive ? 48 : 24
       },
       tooltip: this.tooltipOption(lines, xMode),

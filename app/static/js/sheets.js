@@ -1,6 +1,7 @@
 // Bottom sheets and dialogs. Each holds its own draft selection until applied.
 import { setDebugOverlay } from "./debug-overlay.js";
 import { BIG_PALETTE, colorDist, escapeHtml, formatStep, formatTime, hashColor } from "./format.js";
+import { runControls } from "./run-controls.js";
 import { coerce, defaultSettings, saveSettings, SETTINGS } from "./settings.js";
 
 // Clicking the backdrop itself (not the sheet on it) closes it
@@ -128,24 +129,11 @@ export class RunSheet {
         </div>
       `;
 
-      // Applies at once, like Reroll. Inside the label, but a click on a form
-      // control does not toggle the row's radio / checkbox.
-      const color = document.createElement("input");
-      color.type = "color";
-      color.className = "run-color";
-      color.value = store.runColor(r.run);
-      color.setAttribute("aria-label", `Color of ${r.run}`);
-      color.addEventListener("change", () => {
-        store.colorOverrides.set(r.run, color.value);
-        store.save();
-        this.app.renderCharts();
-      });
-
       info.appendChild(this.lineControls(r.run));
 
       label.appendChild(input);
       label.appendChild(info);
-      label.appendChild(color);
+      label.insertAdjacentHTML("beforeend", runControls(store, r.run));
       frag.appendChild(label);
     }
 
@@ -169,14 +157,13 @@ export class RunSheet {
       box.appendChild(el);
       return el;
     };
-    const type = select("type", store.lineType(run),
-      [["solid", "Solid"], ["dashed", "Dashed"], ["dotted", "Dotted"]]);
+    const type = select("type", store.lineKind(run),
+      [["solid", "Solid"], ["dashed", "Dashed"], ["dotted", "Dotted"], ["halo", "Halo"]]);
     const width = select("width", String(store.ownWidth(run) || ""),
       [["", "Width: auto"], ...["1", "1.5", "2", "3", "4"].map(w => [w, `${w} px`])]);
     box.addEventListener("change", () => {
       store.setLineStyle(run, type.value, width.value);
-      store.save();
-      this.app.renderCharts();
+      this.app.refreshRuns();
     });
     return box;
   }
@@ -341,14 +328,7 @@ export class ViewSheet {
       view.tags = tags;
       const name = dom.viewSheetName.value.trim();
       if (name) view.name = name;
-      view.ownAxes = (view.ownAxes || []).filter(t => tags.includes(t));
-      // Adding a shared-axis tag can push the total axis count past 3;
-      // demote own axes (latest first) until it fits.
-      while (view.ownAxes.length > 0) {
-        const hasShared = tags.some(t => !view.ownAxes.includes(t));
-        if (view.ownAxes.length + (hasShared ? 1 : 0) <= 3) break;
-        view.ownAxes.pop();
-      }
+      view.axes = Object.fromEntries(Object.entries(view.axes).filter(([t]) => tags.includes(t)));
       store.save();
       this.close();
       cards.render();
@@ -369,7 +349,7 @@ export class ViewSheet {
     if (!tags || tags.length === 0) return;
     const name = dom.viewNameInput.value.trim() || tags.join(" + ");
     const id = `v${Date.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`;
-    store.views.push({ id, name, tags, ownAxes: [] });
+    store.views.push({ id, name, tags, axes: {} });
     this.nameDraftTags = null;
     store.expandedGroups.add("__views__");
     store.save();
@@ -380,7 +360,6 @@ export class ViewSheet {
     const { store, cards } = this.app;
     const id = this.targetId;
     store.views = store.views.filter(v => v.id !== id);
-    store.viewHidden.delete(id);
     store.viewUi.delete(id);
     store.save();
     this.close();
@@ -422,7 +401,7 @@ export class ResetSheet {
     store.baseRun = store.runs.length > 0 ? store.runs[0].run : null;
     store.globalRuns = [];
     store.A = {};
-    store.legendHidden.clear();
+    store.hiddenRuns.clear();
     dom.newRunBanner.classList.remove("visible");
     store.save();
     app.updateGlobalBar();

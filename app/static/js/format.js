@@ -36,16 +36,14 @@ function fnv1a(text) {
   return h >>> 0;
 }
 
-export function hashColor(runName) {
-  return PALETTE[fnv1a(runName) % PALETTE.length];
+// Group a tag belongs to: the part before the first "/"
+export function tagGroupName(tag) {
+  const slash = tag.indexOf("/");
+  return slash > 0 ? tag.slice(0, slash) : "other";
 }
 
-// The 4-byte hash as 6 base64url characters, standing in for a run or tag name
-// in URLs
-export function nameId(name) {
-  const h = fnv1a(name);
-  return btoa(String.fromCharCode(h >>> 24, (h >>> 16) & 255, (h >>> 8) & 255, h & 255))
-    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+export function hashColor(runName) {
+  return PALETTE[fnv1a(runName) % PALETTE.length];
 }
 
 export function escapeHtml(str) {

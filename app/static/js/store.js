@@ -1,17 +1,11 @@
-// Shared view state: what is persisted (URL query + localStorage), which
+// Shared view state: what is persisted in localStorage, which
 // runs a tag displays, and how tags are grouped.
-import { hashColor, seriesKey } from "./format.js";
+import { hashColor, seriesKey, tagGroupName } from "./format.js";
 import { computeBaseRangeBounds } from "./series-math.js";
 import { loadSettings } from "./settings.js";
-import { decodeQuery, encodeQuery, isCompactQuery, packSession, unpackSession } from "./url-state.js";
 
 const STORAGE_KEY = "tb_mobile_viewer_state_v3";
 export const HEIGHT_SCALES = [1, 1.5, 2]; // chart height toggle steps
-
-function getTagGroupName(tag) {
-  const slash = tag.indexOf("/");
-  return slash > 0 ? tag.slice(0, slash) : "other";
-}
 
 // Group display order: Pinned first (structural), then groups whose name
 // matches GROUP_PRIORITY_PATTERNS (in list order, alphabetical within one
@@ -37,31 +31,13 @@ function compareTuples(a, b) {
   return 0;
 }
 
-function decodeViewState(str) {
-  try {
-    const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/"));
-    const bytes = Uint8Array.from(bin, ch => ch.charCodeAt(0));
-    const v = JSON.parse(new TextDecoder().decode(bytes));
-    return v && typeof v === "object" ? v : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-// Run/tag name lists in the URL: JSON (base64url) so names containing
-// commas survive; the legacy comma-joined form still loads.
-function decodeNameList(v) {
-  const d = decodeViewState(v);
-  if (Array.isArray(d) && d.every(x => typeof x === "string")) return d;
-  return String(v || "").split(",").filter(Boolean);
-}
-
 export class Store {
-  // env: {location, history, storage}; defaults to the browser globals
+  // env: {storage}; defaults to localStorage
   constructor(env = {}) {
-    this.location = env.location || globalThis.location;
-    this.history = env.history || globalThis.history;
-    this.storage = env.storage || globalThis.localStorage;
+    let storage = env.storage;
+    // Throws when the browser blocks site data: run without saving
+    try { storage ||= globalThis.localStorage; } catch (_) {}
+    this.storage = storage;
 
     this.settings = loadSettings(this.storage);
 
@@ -88,14 +64,13 @@ export class Store {
     this.cardYZoom = new Map();       // cardKey -> {start: 0..100, end: 0..100}
     this.cardYFrame = new Map();      // cardKey -> frozen Y axes while zoomed
     this.seriesCache = new Map();     // seriesKey -> [[step, value, wall_time, rel_time], ...]
-    this.legendHidden = new Map();    // tag -> Set(run)
+    this.hiddenRuns = new Set();      // runs switched off, on every chart
     this.forecastTags = new Set();    // tag -> Base forecast line visible
     this.cardHeightScale = new Map(); // tag -> 1 | 1.5 | 2
-    this.views = [];                  // [{id, name, tags:[], ownAxes:[]}]
+    this.views = [];                  // [{id, name, tags:[], axes:{tag: "left"|"right"}}]; others are shared
     this.viewUi = new Map();          // viewId -> {xMode, heightScale, legendExpanded, collapsed}
-    this.viewHidden = new Map();      // viewId -> Set of "tag\0run"
     this.colorOverrides = new Map();  // run -> hex color (set by Reroll or the picker)
-    this.lineStyles = new Map();      // run -> "d" | "t" (dashed, dotted) + width, e.g. "d2"
+    this.lineStyles = new Map();      // run -> "d" | "t" | "h" (dashed, dotted, halo) + width, e.g. "d2"
   }
 
   series(run, tag) {
@@ -106,18 +81,28 @@ export class Store {
     return this.colorOverrides.get(runName) || hashColor(runName);
   }
 
-  lineType(run) {
+  lineKind(run) {
     const code = this.lineStyles.get(run) || "";
-    return code[0] === "d" ? "dashed" : (code[0] === "t" ? "dotted" : "solid");
+    return { d: "dashed", t: "dotted", h: "halo" }[code[0]] || "solid";
+  }
+
+  // ECharts line type; halo is a solid line with an edge under it
+  lineType(run) {
+    const kind = this.lineKind(run);
+    return kind === "halo" ? "solid" : kind;
+  }
+
+  hasHalo(run) {
+    return this.lineKind(run) === "halo" || (run === this.baseRun && this.settings.halo);
   }
 
   // Width picked for this run; null follows the role widths in Settings
   ownWidth(run) {
-    return parseFloat((this.lineStyles.get(run) || "").replace(/^[dt]/, "")) || null;
+    return parseFloat((this.lineStyles.get(run) || "").replace(/^[dth]/, "")) || null;
   }
 
   setLineStyle(run, type, width) {
-    const code = (type === "dashed" ? "d" : (type === "dotted" ? "t" : "")) + (width || "");
+    const code = ({ dashed: "d", dotted: "t", halo: "h" }[type] || "") + (width || "");
     if (code) this.lineStyles.set(run, code);
     else this.lineStyles.delete(run);
   }
@@ -125,7 +110,7 @@ export class Store {
   getViewUi(viewId) {
     let ui = this.viewUi.get(viewId);
     if (!ui) {
-      ui = { xMode: "step", heightScale: 1, legendExpanded: false, collapsed: false };
+      ui = { xMode: "step", heightScale: 1, legendExpanded: true, collapsed: false };
       this.viewUi.set(viewId, ui);
     }
     return ui;
@@ -225,7 +210,7 @@ export class Store {
     }
 
     for (const tag of filtered) {
-      const gName = getTagGroupName(tag);
+      const gName = tagGroupName(tag);
       if (!groups.has(gName)) groups.set(gName, []);
       groups.get(gName).push(tag);
     }
@@ -253,9 +238,6 @@ export class Store {
     return result;
   }
 
-  // View state (group/tag open-close, per-tag run visibility) packed into a
-  // single URL param as base64url(JSON):
-  // {g:[groupId], c:[collapsedTag], l:[legendExpandedTag], h:{tag:[hiddenRun]}, col:{run:color}, hs:{tag:heightScale}}
   save() {
     const cleanA = {};
     for (const [tag, list] of Object.entries(this.A)) {
@@ -284,81 +266,19 @@ export class Store {
       heightScales: Object.fromEntries(
         Array.from(this.cardHeightScale.entries()).filter(([, v]) => v !== 1)
       ),
-      legendHidden: Object.fromEntries(
-        Array.from(this.legendHidden.entries())
-          .filter(([, s]) => s && s.size > 0)
-          .map(([t, s]) => [t, Array.from(s)])
-      ),
-      viewUi: Object.fromEntries(this.viewUi),
-      viewHidden: Object.fromEntries(
-        Array.from(this.viewHidden.entries())
-          .filter(([, s]) => s && s.size > 0)
-          .map(([vid, s]) => [vid, Array.from(s)])
-      )
+      hiddenRuns: Array.from(this.hiddenRuns),
+      viewUi: Object.fromEntries(this.viewUi)
     };
     try {
       this.storage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch (_) {}
-
-    const query = encodeQuery(payload);
-    const { pathname } = this.location;
-    try {
-      this.history.replaceState(null, "", query ? `${pathname}?session=${packSession(query)}` : pathname);
-    } catch (_) {}
   }
 
   load() {
-    const params = new URLSearchParams(this.location.search);
-    const hasUrlState =
-      params.has("b") || params.has("g") || params.has("a") ||
-      params.has("pin") || params.has("ema") || params.has("out") || params.has("br") ||
-      params.has("ui") || params.has("tf") || params.has("vw");
     let raw = null;
-    // The compact query: inside ?session=, or bare as saved before it
-    const compact = params.has("session") ? unpackSession(params.get("session"))
-      : (isCompactQuery(this.location.search) ? this.location.search : null);
-
-    if (compact !== null) {
-      raw = decodeQuery(`&${compact}`, this.runs.map(r => r.run), this.tags.map(t => t.tag));
-    } else if (hasUrlState) {
-      // Links saved before the compact format
-      raw = {};
-      if (params.has("b")) raw.baseRun = params.get("b");
-      if (params.has("g")) raw.globalRuns = decodeNameList(params.get("g"));
-      if (params.has("a")) {
-        try { raw.A = JSON.parse(params.get("a")); } catch (_) { raw.A = {}; }
-      }
-      if (params.has("pin")) raw.pinned = decodeNameList(params.get("pin"));
-      if (params.has("ema")) raw.ema = parseFloat(params.get("ema"));
-      if (params.has("out")) {
-        const o = parseInt(params.get("out"), 10);
-        raw.outlierMode = Number.isNaN(o) ? 1 : Math.min(2, Math.max(0, o));
-      }
-      if (params.has("br")) raw.baseRangeOnly = params.get("br") === "1";
-      if (params.has("tf")) raw.tagFilter = params.get("tf");
-      if (params.has("vw")) raw.views = decodeViewState(params.get("vw"));
-      if (params.has("ui")) {
-        const v = decodeViewState(params.get("ui"));
-        if (v) {
-          if (Array.isArray(v.g)) raw.expandedGroups = v.g;
-          if (Array.isArray(v.c)) raw.collapsedTags = v.c;
-          if (Array.isArray(v.l)) raw.legendExpanded = v.l;
-          if (Array.isArray(v.f)) raw.forecastTags = v.f;
-          if (v.h && typeof v.h === "object") raw.legendHidden = v.h;
-          if (v.col && typeof v.col === "object") raw.colorOverrides = v.col;
-          if (v.hs && typeof v.hs === "object") raw.heightScales = v.hs;
-          if (v.vu && typeof v.vu === "object") raw.viewUi = v.vu;
-          if (v.vh && typeof v.vh === "object") raw.viewHidden = v.vh;
-        }
-      }
-    } else {
-      try {
-        const stored = this.storage.getItem(STORAGE_KEY);
-        if (stored) raw = JSON.parse(stored);
-      } catch (_) {}
-    }
-
-    if (hasUrlState || compact !== null || params.has("session")) console.debug("[url] decoded", { search: this.location.search, query: compact, state: raw });
+    try {
+      raw = JSON.parse(this.storage.getItem(STORAGE_KEY));
+    } catch (_) {}
 
     const validRuns = new Set(this.runs.map(r => r.run));
     const validTags = new Set(this.tags.map(t => t.tag));
@@ -408,9 +328,10 @@ export class Store {
           id: v.id,
           name: v.name,
           tags: vTags,
-          ownAxes: Array.isArray(v.ownAxes)
-            ? v.ownAxes.filter(t => vTags.includes(t))
-            : (v.axisMode === "individual" ? [...vTags] : [])
+          // ownAxes: how views were stored before Shared / Left / Right
+          axes: Object.fromEntries(Object.entries(v.axes ||
+            Object.fromEntries((v.ownAxes || []).slice(0, 2).map((t, i) => [t, i ? "right" : "left"])))
+            .filter(([t, a]) => vTags.includes(t) && (a === "left" || a === "right")))
         });
       }
     }
@@ -426,14 +347,6 @@ export class Store {
         });
       }
     }
-    this.viewHidden = new Map();
-    if (raw && raw.viewHidden && typeof raw.viewHidden === "object") {
-      for (const [vid, list] of Object.entries(raw.viewHidden)) {
-        if (!this.views.some(v => v.id === vid) || !Array.isArray(list)) continue;
-        const valid = list.filter(k => typeof k === "string");
-        if (valid.length > 0) this.viewHidden.set(vid, new Set(valid));
-      }
-    }
     this.forecastTags = new Set(raw && Array.isArray(raw.forecastTags) ? raw.forecastTags.filter(t => validTags.has(t)) : []);
     this.legendExpanded = new Set(raw && Array.isArray(raw.legendExpanded) ? raw.legendExpanded.filter(t => validTags.has(t)) : []);
     this.collapsedTags = new Set(raw && Array.isArray(raw.collapsedTags) ? raw.collapsedTags.filter(t => validTags.has(t)) : []);
@@ -447,17 +360,10 @@ export class Store {
         if (validTags.has(tag) && v !== 1 && HEIGHT_SCALES.includes(v)) this.cardHeightScale.set(tag, v);
       }
     }
-    this.legendHidden = new Map();
-    if (raw && raw.legendHidden && typeof raw.legendHidden === "object") {
-      for (const [tag, list] of Object.entries(raw.legendHidden)) {
-        if (!validTags.has(tag) || !Array.isArray(list)) continue;
-        const valid = list.filter(r => validRuns.has(r));
-        if (valid.length > 0) this.legendHidden.set(tag, new Set(valid));
-      }
-    }
+    this.hiddenRuns = new Set(Array.isArray(raw?.hiddenRuns) ? raw.hiddenRuns.filter(r => validRuns.has(r)) : []);
     this.lineStyles = new Map();
     for (const [run, code] of Object.entries(raw?.lineStyles || {})) {
-      if (validRuns.has(run) && /^[dt]?([1-6](\.5)?)?$/.test(code) && code) this.lineStyles.set(run, code);
+      if (validRuns.has(run) && /^[dth]?([1-6](\.5)?)?$/.test(code) && code) this.lineStyles.set(run, code);
     }
     this.colorOverrides = new Map();
     if (raw && raw.colorOverrides && typeof raw.colorOverrides === "object") {

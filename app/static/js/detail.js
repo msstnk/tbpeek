@@ -10,7 +10,6 @@ export class DetailModal extends ChartPanel {
     this.highlightPrefix = "dhl";
     this.highlightSize = 10;
     this.tag = null;
-    this.hiddenRuns = new Set(); // toggled via the ECharts legend
     this.xZoom = FULL_ZOOM();
     this.yZoom = FULL_ZOOM();
   }
@@ -53,7 +52,6 @@ export class DetailModal extends ChartPanel {
     this.tag = tag;
     this.xZoom = FULL_ZOOM();
     this.yZoom = FULL_ZOOM();
-    this.hiddenRuns = new Set();
     dom.detailTitle.textContent = tag;
     dom.detailXAxis.value = store.cardXMode.get(tag) || "step";
     dom.detailYScale.value = "auto";
@@ -102,7 +100,7 @@ export class DetailModal extends ChartPanel {
     };
 
     const clip = store.baseRangeOnly
-      ? this.baseRangeClip(tag, runs, mapX, (r) => this.hiddenRuns.has(r))
+      ? this.baseRangeClip(tag, runs, mapX, (r) => store.hiddenRuns.has(r))
       : { min: null, max: null };
 
     const series = [];
@@ -125,7 +123,7 @@ export class DetailModal extends ChartPanel {
       const smoothed = applyEMA(filtered, store.ema);
       const color = store.runColor(run);
       const isBase = run === baseRun;
-      const isVisible = !this.hiddenRuns.has(run);
+      const isVisible = !store.hiddenRuns.has(run);
 
       const data = filtered.map((p, idx) => {
         const xv = mapX(p);
@@ -148,7 +146,7 @@ export class DetailModal extends ChartPanel {
           data: filtered.map(p => [mapX(p), p[1]])
         });
       }
-      if (isBase && isVisible && store.settings.halo) series.push(this.haloSeries(run, store.runZIndex(run) - 1, data));
+      if (isVisible && store.hasHalo(run)) series.push(this.haloSeries(run, store.runZIndex(run) - 1, data));
       series.push({
         name: run,
         type: "line",
@@ -183,7 +181,7 @@ export class DetailModal extends ChartPanel {
           top: 2,
           textStyle: { color: axisColor, fontSize: 11 },
           data: runs,
-          selected: Object.fromEntries(runs.map(r => [r, !this.hiddenRuns.has(r)]))
+          selected: Object.fromEntries(runs.map(r => [r, !store.hiddenRuns.has(r)]))
         },
         dataZoom: this.dataZoomOption(this.xZoom, this.yZoom, 0,
           { height: 26, bottom: 8 },
@@ -211,8 +209,11 @@ export class DetailModal extends ChartPanel {
 
     this.chart.off("legendselectchanged");
     this.chart.on("legendselectchanged", (params) => {
-      this.hiddenRuns = new Set(runs.filter(r => params.selected && params.selected[r] === false));
-      this.render();
+      for (const r of runs) {
+        if (params.selected?.[r] === false) store.hiddenRuns.add(r);
+        else store.hiddenRuns.delete(r);
+      }
+      this.app.refreshRuns();
     });
     this.bindPointer(lines, xMode, dom.detailChart);
   }

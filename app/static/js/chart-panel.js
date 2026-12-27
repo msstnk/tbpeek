@@ -11,6 +11,7 @@ import {
   isNarrowViewport, restoreTooltipOnLeave, showTouchTip
 } from "./tooltip.js";
 
+const HOVER_MS = 100;
 export const FULL_ZOOM = () => ({ start: 0, end: 100 });
 
 export class ChartPanel {
@@ -292,10 +293,20 @@ export class ChartPanel {
   bindPointer(lines, xMode, anchorEl) {
     const chart = this.chart;
     const hl = (s) => `${this.highlightPrefix}_${s.name}`;
-    chart.off("updateAxisPointer");
-    chart.on("updateAxisPointer", (params) => {
-      if (!params.axesInfo || params.axesInfo.length === 0) return;
-      const axisX = params.axesInfo[0].value;
+    // setOption reprocesses every series: redraw at most every HOVER_MS, ending
+    // on the latest position
+    let axisX, shown, timer = null, last = 0;
+    const cancel = () => {
+      clearTimeout(timer);
+      timer = null;
+    };
+    this.cancelHover?.();
+    this.cancelHover = cancel;
+    const draw = () => {
+      timer = null;
+      if (chart.isDisposed() || axisX === shown) return;
+      shown = axisX;
+      last = performance.now();
       const updates = lines
         .filter(s => s.data && s.data.length > 0)
         .map(s => {
@@ -306,9 +317,17 @@ export class ChartPanel {
       if (isNarrowViewport() && !chart.__tipSuppressed) {
         showTouchTip(anchorEl, this.headerFor(xMode, axisX), this.tooltipRows(lines, axisX, xMode), this.app.store.ema > 0);
       }
+    };
+    chart.off("updateAxisPointer");
+    chart.on("updateAxisPointer", (params) => {
+      if (!params.axesInfo || params.axesInfo.length === 0) return;
+      axisX = params.axesInfo[0].value;
+      timer ??= setTimeout(draw, Math.max(0, last + HOVER_MS - performance.now()));
     });
     chart.off("globalout");
     chart.on("globalout", () => {
+      cancel();
+      shown = undefined;
       chart.setOption({ series: lines.map(s => ({ id: hl(s), data: [] })) });
       restoreTooltipOnLeave(chart);
       hideTouchTip();
