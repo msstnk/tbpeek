@@ -283,42 +283,6 @@ button, input, select {
   white-space: nowrap;
 }
 
-.view-tag-list {
-  padding: 6px 10px 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.view-tag-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.view-tag-name {
-  background: none;
-  border: none;
-  padding: 2px 0;
-  color: var(--text);
-  font-weight: 600;
-  font-size: 12px;
-  font-family: inherit;
-  cursor: pointer;
-  text-align: left;
-}
-
-.view-tag-scale {
-  color: var(--text-muted);
-  font-size: 11px;
-}
-
-.view-axis-mode {
-  color: var(--text-muted);
-  font-size: 11px;
-}
-
 .legend-group-row td {
   font-weight: 700;
   font-size: 11px;
@@ -530,7 +494,7 @@ button, input, select {
 }
 
 .latest-table td {
-  padding: 5px 6px;
+  padding: 1px 6px;
   border-bottom: 1px solid var(--surface-2);
   vertical-align: middle;
 }
@@ -1004,20 +968,58 @@ button, input, select {
   outline-offset: -2px;
 }
 
-.run-color {
-  width: 36px;
-  height: 36px;
-  margin-left: auto;
-  padding: 2px;
-  flex-shrink: 0;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-  cursor: pointer;
-}
-
 .run-line-style {
   display: flex;
   gap: 6px;
   margin-top: 4px;
+}
+
+.run-ctls {
+  display: inline-flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.run-ctl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  margin: 0;
+  padding: 0 1px;
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.latest-tbody .run-cell-name {
+  cursor: grab;
+  touch-action: none; /* a swipe on the name drags the row, not the page */
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.latest-tbody tr.drop-before td,
+.latest-tbody tr.drop-after td {
+  background: repeating-linear-gradient(90deg, var(--accent) 0 6px, transparent 6px 10px) top / 100% 2px no-repeat;
+}
+.latest-tbody tr.drop-after td {
+  background-position: bottom;
+}
+.run-picker {
+  position: fixed;
+  opacity: 0;
+  pointer-events: none;
+}
+
+label.run-ctl {
+  cursor: pointer;
+}
+.axis-pick {
+  margin-left: 8px;
+  padding: 0 4px;
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 400;
+  cursor: pointer;
 }

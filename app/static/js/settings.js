@@ -1,5 +1,4 @@
-// Per-device display settings. Kept out of the URL so a shared link does not
-// carry one user's preferences.
+// Per-device display settings
 const KEY = "tbpeek_settings_v1";
 
 export const SETTINGS = [
