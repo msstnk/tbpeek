@@ -20,7 +20,6 @@ export class ChartPanel {
     this.chart = null;
     this.dataCache = null; // {xMin, xMax, axes:[{seriesList, baseLatestY}]} for Y rescaling
     this.zoomPrefix = "dz";
-    this.highlightPrefix = "hl";
     this.highlightSize = 9;
   }
 
@@ -33,7 +32,6 @@ export class ChartPanel {
   setYZoom() { throw new Error("not implemented"); }
   // yAxis patch for a datazoom rescale; null = leave the chart alone
   yAxisPatch([b]) { return b ? { min: b.min, max: b.max } : null; }
-  seriesColor(s) { return this.app.store.runColor(s.name); }
   tooltipRows(lines, axisX, xMode) {
     const store = this.app.store;
     return buildTooltipRows(lines, axisX, xMode, store.baseRun, (r) => store.runColor(r));
@@ -274,28 +272,31 @@ export class ChartPanel {
     };
   }
 
-  // One silent scatter per line series for the nearest-point highlight
-  highlightSeries(lines) {
+  // How a line series shows its point while highlighted; the line stays as is
+  styleHighlight(lines) {
     const { dark } = this.theme();
-    return lines.map(s => ({
-      id: `${this.highlightPrefix}_${s.name}`,
-      type: "scatter",
-      ...(s.yAxisIndex !== undefined ? { yAxisIndex: s.yAxisIndex } : {}),
-      z: s.z + 1,
-      silent: true,
-      symbolSize: this.highlightSize,
-      itemStyle: { color: this.seriesColor(s), borderColor: dark ? "#1e293b" : "#fff", borderWidth: 2 },
-      data: []
-    }));
+    for (const s of lines) {
+      s.symbol = "circle";
+      s.symbolSize = this.highlightSize;
+      s.emphasis = {
+        focus: "none",
+        scale: false,
+        lineStyle: { width: s.lineStyle.width },
+        itemStyle: { borderColor: dark ? "#1e293b" : "#fff", borderWidth: 2 }
+      };
+    }
   }
 
   // lines: the highlighted (non-raw, non-forecast) series of the current option
   bindPointer(lines, xMode, anchorEl) {
     const chart = this.chart;
-    const hl = (s) => `${this.highlightPrefix}_${s.name}`;
-    // setOption reprocesses every series: redraw at most every HOVER_MS, ending
-    // on the latest position
-    let axisX, shown, timer = null, last = 0;
+    // Move the highlight at most every HOVER_MS, ending on the latest position.
+    // Actions only restyle: unlike setOption they do not reprocess the series
+    let axisX, shown, timer = null, last = 0, marked = [];
+    const downplay = () => {
+      if (marked.length > 0) chart.dispatchAction({ type: "downplay", batch: marked });
+      marked = [];
+    };
     const cancel = () => {
       clearTimeout(timer);
       timer = null;
@@ -307,13 +308,11 @@ export class ChartPanel {
       if (chart.isDisposed() || axisX === shown) return;
       shown = axisX;
       last = performance.now();
-      const updates = lines
+      downplay();
+      marked = lines
         .filter(s => s.data && s.data.length > 0)
-        .map(s => {
-          const best = s.data[nearestPointIndex(s.data, axisX, 0)];
-          return { id: hl(s), data: [[best[0], best[1]]] };
-        });
-      chart.setOption({ series: updates });
+        .map(s => ({ seriesName: s.name, dataIndex: nearestPointIndex(s.data, axisX, 0) }));
+      if (marked.length > 0) chart.dispatchAction({ type: "highlight", batch: marked });
       if (isNarrowViewport() && !chart.__tipSuppressed) {
         showTouchTip(anchorEl, this.headerFor(xMode, axisX), this.tooltipRows(lines, axisX, xMode), this.app.store.ema > 0);
       }
@@ -328,7 +327,7 @@ export class ChartPanel {
     chart.on("globalout", () => {
       cancel();
       shown = undefined;
-      chart.setOption({ series: lines.map(s => ({ id: hl(s), data: [] })) });
+      downplay();
       restoreTooltipOnLeave(chart);
       hideTouchTip();
     });

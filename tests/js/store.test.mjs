@@ -42,7 +42,7 @@ test("displayed runs, grouping and z order", () => {
   store.A["val/loss"] = ["old", "new,run"];
   assert.deepEqual(store.getDisplayedRuns("val/loss"), ["new,run", "old"]);
   assert.deepEqual(store.buildGroupedTags().map(g => g.id), ["__pinned__", "val", "other"]);
-  assert.ok(store.runZIndex("new,run") > store.runZIndex("old"));
+  assert.ok(store.runZIndex("new,run", "val/loss") > store.runZIndex("old", "val/loss"));
 });
 
 test("base range zoom uses the card's X mode and every plotted tag", () => {
@@ -87,4 +87,21 @@ test("blocked site data does not stop the app", () => {
   const store = new Store();
   store.load();
   store.save();
+});
+
+test("dragging reorders runs under a fixed Base, and the order is saved", () => {
+  const a = makeStore();
+  a.store.runs = ["base", "a", "b"].map(run => ({ run }));
+  a.store.load();
+  a.store.globalRuns = ["a", "b"];
+  a.store.moveRun("lr", "b", "a");
+  a.store.moveRun("lr", "b", "base"); // cannot pass the Base
+  assert.deepEqual(a.store.getDisplayedRuns("lr"), ["base", "b", "a"]);
+  assert.ok(a.store.runZIndex("b", "lr") > a.store.runZIndex("a", "lr"));
+  a.store.save();
+  const b = makeStore(a.storage).store;
+  b.runs = a.store.runs;
+  b.load();
+  b.globalRuns = ["a", "b"];
+  assert.deepEqual(b.getDisplayedRuns("lr"), ["base", "b", "a"]);
 });

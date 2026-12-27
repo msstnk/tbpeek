@@ -65,6 +65,7 @@ export class Store {
     this.cardYFrame = new Map();      // cardKey -> frozen Y axes while zoomed
     this.seriesCache = new Map();     // seriesKey -> [[step, value, wall_time, rel_time], ...]
     this.hiddenRuns = new Set();      // runs switched off, on every chart
+    this.runOrder = [];               // runs dragged in a legend, frontmost first
     this.forecastTags = new Set();    // tag -> Base forecast line visible
     this.cardHeightScale = new Map(); // tag -> 1 | 1.5 | 2
     this.views = [];                  // [{id, name, tags:[], axes:{tag: "left"|"right"}}]; others are shared
@@ -116,28 +117,27 @@ export class Store {
     return ui;
   }
 
-  // Displayed runs for tag T = {baseRun} ∪ globalRuns ∪ A(T)
+  // Displayed runs for tag T = {baseRun} ∪ globalRuns ∪ A(T), in legend order:
+  // Base first, then the moved runs, then the rest as added
   getDisplayedRuns(tag) {
-    const out = [];
-    const seen = new Set();
-    if (this.baseRun) {
-      seen.add(this.baseRun);
-      out.push(this.baseRun);
-    }
-    for (const r of this.globalRuns) {
-      if (!seen.has(r)) {
-        seen.add(r);
-        out.push(r);
-      }
-    }
-    const added = this.A[tag] || [];
-    for (const r of added) {
-      if (!seen.has(r)) {
-        seen.add(r);
-        out.push(r);
-      }
-    }
-    return out;
+    const rank = (run) => {
+      if (run === this.baseRun) return -1;
+      const i = this.runOrder.indexOf(run);
+      return i < 0 ? this.runOrder.length : i;
+    };
+    const runs = new Set([this.baseRun, ...this.globalRuns, ...(this.A[tag] || [])].filter(Boolean));
+    return [...runs].sort((a, b) => rank(a) - rank(b));
+  }
+
+  // Put a run where another is in a tag's legend; the Base row stays on top
+  moveRun(tag, run, target) {
+    const shown = this.getDisplayedRuns(tag).filter(r => r !== this.baseRun);
+    if (run === target || !shown.includes(run) || !shown.includes(target)) return;
+    const order = [...new Set([...this.runOrder, ...shown])];
+    const to = order.indexOf(target);
+    order.splice(order.indexOf(run), 1);
+    order.splice(to, 0, run);
+    this.runOrder = order;
   }
 
   // dataZoom percentages framing the Base Range window of tags[0], relative to
@@ -177,11 +177,10 @@ export class Store {
     return this.globalRuns.includes(run) ? widthGlobal : widthCompare;
   }
 
-  // Z-index priority: Base Run always strictly on top (z=20), Global runs (z=10), Compare runs (z=2)
-  runZIndex(run) {
-    if (run === this.baseRun) return 20;
-    if (this.globalRuns.includes(run)) return 10;
-    return 2;
+  // Every run has its own z so highlighting never reorders lines: higher in the
+  // legend is nearer the front. Steps of 3 leave room for halo and raw below.
+  runZIndex(run, tag) {
+    return 3000 - 3 * this.getDisplayedRuns(tag).indexOf(run);
   }
 
   // Build "/" prefix groups. Pinned tags appear in Pinned group AND stay in their original group!
@@ -267,6 +266,7 @@ export class Store {
         Array.from(this.cardHeightScale.entries()).filter(([, v]) => v !== 1)
       ),
       hiddenRuns: Array.from(this.hiddenRuns),
+      runOrder: this.runOrder,
       viewUi: Object.fromEntries(this.viewUi)
     };
     try {
@@ -361,6 +361,7 @@ export class Store {
       }
     }
     this.hiddenRuns = new Set(Array.isArray(raw?.hiddenRuns) ? raw.hiddenRuns.filter(r => validRuns.has(r)) : []);
+    this.runOrder = Array.isArray(raw?.runOrder) ? raw.runOrder.filter(r => validRuns.has(r)) : [];
     this.lineStyles = new Map();
     for (const [run, code] of Object.entries(raw?.lineStyles || {})) {
       if (validRuns.has(run) && /^[dth]?([1-6](\.5)?)?$/.test(code) && code) this.lineStyles.set(run, code);

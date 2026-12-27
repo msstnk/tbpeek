@@ -991,6 +991,19 @@ button, input, select {
   color: var(--text-muted);
   cursor: pointer;
 }
+.latest-tbody .run-cell-name {
+  cursor: grab;
+  touch-action: none; /* a swipe on the name drags the row, not the page */
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.latest-tbody tr.drop-before td,
+.latest-tbody tr.drop-after td {
+  background: repeating-linear-gradient(90deg, var(--accent) 0 6px, transparent 6px 10px) top / 100% 2px no-repeat;
+}
+.latest-tbody tr.drop-after td {
+  background-position: bottom;
+}
 .run-picker {
   position: fixed;
   width: 1px;

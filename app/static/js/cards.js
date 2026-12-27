@@ -233,7 +233,7 @@ export class Card extends ChartPanel {
       ? '<span class="pill">Base</span>'
       : (isGlobal ? '<span class="pill pill-global">Global</span>' : "");
     return `
-      <tr class="${store.hiddenRuns.has(run) ? "run-hidden" : ""}" data-run="${safeRun}">
+      <tr class="${store.hiddenRuns.has(run) ? "run-hidden" : ""}" data-run="${safeRun}" data-tag="${escapeHtml(tag)}">
         <td>
           <div class="run-cell">
             ${runControls(store, run)}
@@ -512,7 +512,7 @@ export class TagCard extends Card {
     const store = this.app.store;
     const baseRun = store.baseRun;
     const color = store.runColor(baseRun);
-    const z = store.runZIndex(baseRun);
+    const z = store.runZIndex(baseRun, this.tag);
     const out = [];
     if (band) {
       // Outer 2 Sigma first so the 1 Sigma band draws over it
@@ -605,7 +605,7 @@ export class TagCard extends Card {
         if (d[0] > xMax) xMax = d[0];
       }
 
-      const zVal = store.runZIndex(run);
+      const zVal = store.runZIndex(run, tag);
       const color = store.runColor(run);
       if (store.hasHalo(run)) series.push(this.haloSeries(run, zVal - 1, data));
       series.push({
@@ -664,6 +664,7 @@ export class TagCard extends Card {
     series.push(...this.forecastSeries(forecast, band));
 
     const { splitColor } = this.theme();
+    this.styleHighlight(lines);
     this.apply({
       animation: false,
       grid: {
@@ -690,7 +691,7 @@ export class TagCard extends Card {
         axisLabel: this.yLabel(10),
         splitLine: { lineStyle: { color: splitColor } }
       },
-      series: [...series, ...this.highlightSeries(lines)]
+      series
     }, lines, xMode, chartEl);
   }
 }
@@ -707,7 +708,6 @@ export class ViewCard extends Card {
   zoomTags() { return this.view.tags; }
   xMode() { return this.ui.xMode || "step"; }
   yAxisPatch(bounds) { return bounds.map(b => b ? { min: b.min, max: b.max } : {}); }
-  seriesColor(s) { return this.app.store.runColor(s._run); }
 
   tooltipRows(lines, axisX, xMode) {
     const store = this.app.store;
@@ -841,10 +841,10 @@ export class ViewCard extends Card {
           if (d[0] < xMin) xMin = d[0];
           if (d[0] > xMax) xMax = d[0];
         }
-        // Strict per-(tag, run) z order: the run class stays primary (base >
-        // global > other, with the raw/highlight offsets inside the band),
-        // and earlier tags win ties across tags.
-        const zVal = store.runZIndex(run) * 1000 - ti * 4;
+        // Strict per-(tag, run) z order: the legend position stays primary
+        // (with the raw/halo offsets inside the band), and earlier tags win
+        // ties across tags.
+        const zVal = store.runZIndex(run, tag) * 1000 - ti * 4;
         const color = store.runColor(run);
         const lineType = store.lineType(run);
         if (store.hasHalo(run)) {
@@ -947,6 +947,7 @@ export class ViewCard extends Card {
       return ax;
     });
 
+    this.styleHighlight(lines);
     this.apply({
       animation: false,
       grid: {
@@ -966,7 +967,7 @@ export class ViewCard extends Card {
         splitLine: { show: false }
       }),
       yAxis: yAxes,
-      series: [...series, ...this.highlightSeries(lines)]
+      series
     }, lines, xMode, chartEl);
   }
 }

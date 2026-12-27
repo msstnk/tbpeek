@@ -7,7 +7,6 @@ export class DetailModal extends ChartPanel {
   constructor(app) {
     super(app);
     this.zoomPrefix = "det";
-    this.highlightPrefix = "dhl";
     this.highlightSize = 10;
     this.tag = null;
     this.xZoom = FULL_ZOOM();
@@ -138,7 +137,7 @@ export class DetailModal extends ChartPanel {
         series.push({
           name: `${run} (raw)`,
           type: "line",
-          z: isBase ? 5 : 1,
+          z: store.runZIndex(run, tag) - 1,
           showSymbol: false,
           silent: true,
           lineStyle: { width: 1, opacity: store.settings.rawOpacity, color },
@@ -146,11 +145,11 @@ export class DetailModal extends ChartPanel {
           data: filtered.map(p => [mapX(p), p[1]])
         });
       }
-      if (isVisible && store.hasHalo(run)) series.push(this.haloSeries(run, store.runZIndex(run) - 1, data));
+      if (isVisible && store.hasHalo(run)) series.push(this.haloSeries(run, store.runZIndex(run, tag) - 1, data));
       series.push({
         name: run,
         type: "line",
-        z: store.runZIndex(run),
+        z: store.runZIndex(run, tag),
         showSymbol: filtered.length === 1,
         symbolSize: 6,
         lineStyle: { width: store.lineWidth(run), color, type: store.lineType(run) },
@@ -171,6 +170,7 @@ export class DetailModal extends ChartPanel {
     const yBounds = yMode === "auto" ? this.yBounds(axis, win) : null;
     const manual = (v, fallback) => yMode === "manual" && Number.isFinite(v) ? v : fallback;
 
+    this.styleHighlight(lines);
     this.chart.setOption(
       {
         animation: false,
@@ -202,7 +202,7 @@ export class DetailModal extends ChartPanel {
           axisLabel: this.yLabel(11),
           splitLine: { lineStyle: { color: splitColor } }
         },
-        series: [...series, ...this.highlightSeries(lines)]
+        series
       },
       { notMerge: true }
     );

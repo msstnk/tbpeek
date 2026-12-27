@@ -1,4 +1,5 @@
-// Eye / color dot / line buttons shown beside a run name, and their clicks.
+// Eye / color dot / line buttons shown beside a run name, their clicks, and
+// dragging a legend row by that name to reorder runs.
 import { escapeHtml } from "./format.js";
 
 const svg = (body) => `<svg viewBox="0 0 20 14" width="20" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">${body}</svg>`;
@@ -36,7 +37,52 @@ export function bindRunControls(app) {
     app.refreshRuns();
   });
 
+  let dragged = false; // a drag ends in a click that must not toggle the row
+  document.addEventListener("pointerdown", (e) => {
+    dragged = false;
+    const row = e.target.closest(".run-cell-name")?.closest("tr[data-run]");
+    if (!row || e.button !== 0 || row.dataset.run === store.baseRun) return;
+    const { run, tag } = row.dataset;
+    const body = row.parentElement;
+    const startY = e.clientY;
+    let over = null;
+    // The dashed line sits where the run will land: under a row below the
+    // dragged one, over a row above it
+    const mark = (next) => {
+      over?.classList.remove("drop-before", "drop-after");
+      over = next;
+      if (!over) return;
+      const runs = store.getDisplayedRuns(tag);
+      over.classList.add(runs.indexOf(over.dataset.run) > runs.indexOf(run) ? "drop-after" : "drop-before");
+    };
+    const move = (ev) => {
+      if (!dragged && Math.abs(ev.clientY - startY) < 5) return;
+      dragged = true;
+      const tr = document.elementFromPoint(ev.clientX, ev.clientY)?.closest("tr[data-run]");
+      const ok = tr && tr.parentElement === body && tr.dataset.tag === tag &&
+        tr.dataset.run !== run && tr.dataset.run !== store.baseRun;
+      mark(ok ? tr : null);
+    };
+    const end = (ev) => {
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerup", end);
+      document.removeEventListener("pointercancel", end);
+      const target = over?.dataset.run;
+      mark(null);
+      if (ev.type !== "pointerup" || !target) return;
+      store.moveRun(tag, run, target);
+      app.refreshRuns();
+    };
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", end);
+    document.addEventListener("pointercancel", end);
+  });
+
   document.addEventListener("click", (e) => {
+    if (dragged) {
+      dragged = false;
+      return;
+    }
     const button = e.target.closest("[data-act]");
     const el = button || e.target.closest(".latest-tbody tr[data-run]");
     if (!el) return;
