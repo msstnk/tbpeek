@@ -1,6 +1,4 @@
 // Series fetching and metadata polling.
-import { seriesKey } from "./format.js";
-
 // Wrapped, not aliased: a browser fetch / timer called as env.fetch(...) would
 // otherwise throw "Illegal invocation"
 const browserEnv = {
@@ -18,7 +16,7 @@ export class DataLoader {
     this.app = app;
     this.env = { ...browserEnv, ...env };
     this.knownRuns = new Set();
-    this.runFilesId = new Map();
+    this.defaultBranches = new Map();
     this.pendingKeys = new Set();
     this.debounceTimer = null;
     this.metadataInFlight = false;
@@ -49,11 +47,15 @@ export class DataLoader {
     return tags;
   }
 
-  // Every (run, tag) pair displayed by the active tags, once each
+  // Every (run, tag) pair displayed by the active tags, once each, on the
+  // run's selected branch
   activeRequests() {
+    const { store } = this.app;
     const reqs = new Map();
     for (const tag of this.activeTags()) {
-      for (const run of this.app.store.getDisplayedRuns(tag)) reqs.set(seriesKey(run, tag), { run, tag });
+      for (const run of store.getDisplayedRuns(tag)) {
+        reqs.set(store.cacheKey(run, tag), { run, tag, branch: store.selectedBranch(run) });
+      }
     }
     return reqs;
   }
@@ -70,9 +72,11 @@ export class DataLoader {
     this.debounceTimer = null;
     const { store, cards, detail } = this.app;
     const reqs = [];
+    const keys = []; // as requested: the selection may change while in flight
     for (const [key, req] of this.activeRequests()) {
       if (store.seriesCache.has(key) || this.pendingKeys.has(key)) continue;
       this.pendingKeys.add(key);
+      keys.push(key);
       reqs.push(req);
     }
 
@@ -84,18 +88,18 @@ export class DataLoader {
     try {
       const res = await this.fetchSeries(reqs);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      for (const item of await res.json()) {
-        const key = seriesKey(item.run, item.tag);
-        store.seriesCache.set(key, item.points || []);
-        this.pendingKeys.delete(key);
-      }
+      // The server answers in request order
+      (await res.json()).forEach((item, i) => {
+        store.seriesCache.set(keys[i], item.points || []);
+        this.pendingKeys.delete(keys[i]);
+      });
       // Render every visible card, not only affected tags: a freshly mounted
       // card (e.g. a Pinned duplicate) whose data was already fully cached
       // would otherwise stay blank until its tag happened to change.
       cards.renderVisible();
       if (detail.tag) detail.render();
     } catch (err) {
-      for (const r of reqs) this.pendingKeys.delete(seriesKey(r.run, r.tag));
+      for (const key of keys) this.pendingKeys.delete(key);
       console.error("Failed to fetch series batch:", err);
       cards.renderVisible();
     }
@@ -138,19 +142,13 @@ export class DataLoader {
     store.runs = runs;
     store.runMap = new Map(runs.map(r => [r.run, r]));
 
-    // A new event file means the run was restarted or resumed: the resume
-    // re-logs the steps since the last checkpoint with new values, and the
-    // server's merge now prefers those for steps the cache already holds.
-    // The incremental append below can never revise them, so drop the run's
-    // cached series and let them refetch in full.
+    // A new default branch means the run was restarted or resumed. The
+    // incremental append below can never revise cached steps, so drop the
+    // run's cached series and let them refetch in full.
     for (const r of runs) {
-      const prevId = this.runFilesId.get(r.run);
-      if (prevId !== undefined && prevId !== r.files_id) {
-        for (const key of [...store.seriesCache.keys()]) {
-          if (key.split("\0")[0] === r.run) store.seriesCache.delete(key);
-        }
-      }
-      this.runFilesId.set(r.run, r.files_id);
+      const prev = this.defaultBranches.get(r.run);
+      if (prev !== undefined && prev !== r.default_branch) store.dropSeries(r.run);
+      this.defaultBranches.set(r.run, r.default_branch);
     }
     store.tags = tags;
 
@@ -177,21 +175,24 @@ export class DataLoader {
     // receive their incremental series update in this same cycle.
     if (prevTagList !== tagList()) cards.render();
 
-    // A run restarted under the same name rewinds its steps: the server's
-    // per-run max_step then falls below the cached last step. Drop those
+    // A run whose files were removed or rewritten rewinds its steps: the
+    // branch's max_step then falls below the cached last step. Drop those
     // cache entries so they refetch in full — the incremental after_step
     // filter could never merge the rewound points.
     for (const [key, pts] of store.seriesCache.entries()) {
       if (!pts || pts.length === 0) continue;
-      const info = store.runMap.get(key.split("\0")[0]);
-      if (info && typeof info.max_step === "number" && pts[pts.length - 1][0] > info.max_step) {
+      const [run, branch] = key.split("\0");
+      const info = store.runMap.get(run);
+      const maxStep = info?.branches?.find(b => String(b.id) === branch)?.max_step ?? info?.max_step;
+      if (typeof maxStep === "number" && pts[pts.length - 1][0] > maxStep) {
         store.seriesCache.delete(key);
       }
     }
 
-    const incReqs = [...this.activeRequests()].map(([key, { run, tag }]) => {
+    const active = [...this.activeRequests()];
+    const incReqs = active.map(([key, req]) => {
       const existing = store.seriesCache.get(key);
-      return { run, tag, after_step: existing && existing.length > 0 ? existing[existing.length - 1][0] : null };
+      return { ...req, after_step: existing && existing.length > 0 ? existing[existing.length - 1][0] : null };
     });
     if (incReqs.length === 0) return;
 
@@ -199,9 +200,9 @@ export class DataLoader {
     if (!res.ok) return;
     const changedTags = new Set();
 
-    for (const item of await res.json()) {
+    for (const [i, item] of (await res.json()).entries()) {
       if (!item.points || item.points.length === 0) continue;
-      const key = seriesKey(item.run, item.tag);
+      const key = active[i][0];
       const prev = store.seriesCache.get(key);
       if (prev && prev.length > 0) {
         const lastStep = prev[prev.length - 1][0];
@@ -217,7 +218,7 @@ export class DataLoader {
           if (prev.length > max) prev.splice(0, prev.length - max);
           changedTags.add(item.tag);
         }
-      } else {
+      } else if (incReqs[i].after_step === null) { // not a tail of a dropped entry
         store.seriesCache.set(key, item.points);
         changedTags.add(item.tag);
       }

@@ -46,6 +46,25 @@ export function hashColor(runName) {
   return PALETTE[fnv1a(runName) % PALETTE.length];
 }
 
+// Gives every key without a color the palette color farthest from those in use
+// (the first one is random). Null when nothing was missing
+export function spreadColors(keys, colors = {}, random = Math.random) {
+  const missing = keys.filter(k => !colors[k]);
+  if (missing.length === 0) return null;
+  const out = { ...colors };
+  const used = keys.map(k => colors[k]).filter(Boolean);
+  for (const key of missing) {
+    let best = [], bestDist = -1;
+    for (const c of BIG_PALETTE) {
+      const d = used.reduce((m, u) => Math.min(m, colorDist(c, u)), Infinity);
+      if (d > bestDist) { best = [c]; bestDist = d; } else if (d === bestDist) best.push(c);
+    }
+    out[key] = best[Math.floor(random() * best.length)];
+    used.push(out[key]);
+  }
+  return out;
+}
+
 export function escapeHtml(str) {
   return String(str)
     .replace(/&/g, "&amp;")
@@ -120,6 +139,11 @@ export function formatRelHm(sec) {
 
 export function seriesKey(run, tag) {
   return run + "\0" + tag;
+}
+
+// Series caches hold one branch of a run; seriesKey stays for per-line view styles
+export function cacheKey(run, branch, tag) {
+  return run + "\0" + (branch ?? "") + "\0" + tag;
 }
 
 export function makeCardKey(groupId, tag) {

@@ -13,12 +13,13 @@ tbpeek is a smartphone-native, lightweight server I built so I can check TensorB
 - **AI Prediction**: per-tag 🤖 toggle forecasts the Base Run's curve with an ONNX model that runs entirely in the browser. See [AI Prediction](#ai-prediction).
 - **Python native**: a pure-Python streaming TFRecord + Event protobuf parser reads the logs — no TensorFlow required.
 - **TensorBoard-style tag grouping**: like TensorBoard, tags are grouped by `/` prefix (`val/`, `train/`, …) and collapsed by default. Favorite tags can be pinned to a group at the top.
-- **Views**: user-defined overlays that plot several tags on one card, with each tag on the Shared, Left or Right Y axis.
+- **Views**: user-defined overlays that plot several tags on one card, with each tag on the Shared, Left or Right Y axis. Each run × tag line has its own color, line style and visibility, set in the view's legend; 🎲 there spreads the colors far apart again.
 - **Run Selection**: a **Base Run** (the primary run everything is anchored to), **Global Runs** (shown across all tags), and per-tag **Compare** runs you can add tag by tag. Each run's visibility, color and line style (solid, dashed, dotted, halo) apply to every chart; line width can be picked there. Dragging a run name in a legend reorders runs (Base stays first), which is also their front-to-back order on the chart.
 - **Mouse gestures**: drag to zoom into a box, right-click to switch Zoom on / off (in the fullscreen view: reset zoom), Shift + drag to pan. Left clicks in the plot cycle the tooltip: pinned → hidden → following.
 - **Touch gestures**: pinch to zoom both axes, swipe with two fingers to zoom X or Y, and hold then drag to pan. Zooming keeps the Y axis where it was.
 - **Settings**: line widths, auto reload interval and more, from the ☰ menu; saved per device.
 - **Saved view state**: kept in the browser's localStorage, per device.
+- **Run Branches**: restarting or resuming under the same run name rewinds steps; each such incarnation stays selectable in the run sheet (newest by default).
 - **Continuous Relative Time**: unlike the original TensorBoard, Rel. Time does not honor each event's wall time — the axis is stitched from the series' own pace, so a run that was stopped and resumed still reads as one continuous curve.
 
 ## Requirements

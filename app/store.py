@@ -12,7 +12,6 @@ Startup optimization:
 
 from __future__ import annotations
 
-import hashlib
 import os
 import threading
 import time
@@ -27,6 +26,7 @@ from app.cache import (
     index_event_file_worker,
     load_cached_file_state,
     save_cached_file_state,
+    step_bounds,
 )
 from app.lttb import Point, lttb_downsample
 from app.tfevents import ScalarRecord, read_event_file_incremental
@@ -45,11 +45,95 @@ class _EventFileState:
     # Metadata always available immediately on startup
     max_wall_time: float = 0.0
     max_step: int | None = None
+    min_step: int | None = None
+    first_wall_time: float = 0.0
     tags: set[str] = field(default_factory=set)
     # Full per-step series data (loaded lazily when series_loaded is True)
     series_loaded: bool = False
     tag_steps: dict[str, dict[int, tuple[float, int, float]]] = field(
         default_factory=dict
+    )
+
+    def apply_meta(self, meta: CachedFileMeta) -> None:
+        self.size = meta.size
+        self.mtime_ns = meta.mtime_ns
+        self.max_wall_time = meta.max_wall_time
+        self.max_step = meta.max_step
+        self.min_step = meta.min_step
+        self.first_wall_time = meta.first_wall_time
+        self.tags = set(meta.tags)
+
+    def summarize(self) -> None:
+        """Refresh the metadata from the loaded series."""
+        self.tags = set(self.tag_steps)
+        self.min_step, self.max_step, self.first_wall_time = step_bounds(self.tag_steps)
+
+    def meta(self, run_name: str) -> CachedFileMeta:
+        return CachedFileMeta(
+            run_name=run_name,
+            filename=self.filename,
+            size=self.size,
+            mtime_ns=self.mtime_ns,
+            max_wall_time=self.max_wall_time,
+            max_step=self.max_step,
+            tags=sorted(self.tags),
+            min_step=self.min_step,
+            first_wall_time=self.first_wall_time,
+        )
+
+
+@dataclass(slots=True)
+class _Branch:
+    """One incarnation of a run: the event files since one step rewind."""
+
+    id: int
+    parent: _Branch | None
+    files: list[_EventFileState]
+
+    @property
+    def max_step(self) -> int:
+        return max(f.max_step for f in self.files)
+
+
+def _build_branches(run_state: _RunState) -> list[_Branch]:
+    """A file starting at or below the head's max step opens a new branch."""
+    branches: list[_Branch] = []
+    head_max = 0
+    for f in sorted(
+        (f for f in run_state.files.values() if f.min_step is not None),
+        key=lambda f: (f.first_wall_time, f.filename),
+    ):
+        if not branches or f.min_step <= head_max:
+            parent = branches[-1] if branches else None
+            branches.append(_Branch(len(branches) + 1, parent, [f]))
+            head_max = f.max_step
+        else:
+            branches[-1].files.append(f)
+            head_max = max(head_max, f.max_step)
+    return branches
+
+
+def _compose_points(leaf: _Branch, tag: str) -> list[Point]:
+    """Series of one branch: the ancestors up to each rewind point, then its own files."""
+    path: list[tuple[_Branch, int | None]] = []
+    node: _Branch | None = leaf
+    cut: int | None = None  # steps at or above this were rewound later on the path
+    while node is not None:
+        path.append((node, cut))
+        first = node.files[0]
+        steps = first.tag_steps.get(tag)
+        start = min(steps) if steps else first.min_step
+        cut = start if cut is None else min(cut, start)
+        node = node.parent
+
+    merged: dict[int, tuple[float, str, int, float]] = {}
+    for branch, limit in reversed(path):
+        for f in branch.files:
+            for step, (wt, seq_idx, val) in f.tag_steps.get(tag, {}).items():
+                if limit is None or step < limit:
+                    merged[step] = (wt, f.filename, seq_idx, val)
+    return _compute_stitched_points(
+        [(step, *data) for step, data in sorted(merged.items())]
     )
 
 
@@ -62,11 +146,11 @@ class _RunState:
     tags: set[str] = field(default_factory=set)
     last_wall_time: float = 0.0
     max_mtime_ns: int = 0
-    max_step: int | None = None
     # Lazy series state (populated on demand when /api/series requests this run)
     series_loaded: bool = False
-    series_cache: dict[str, list[Point]] = field(default_factory=dict)
+    series_cache: dict[tuple[int, str], list[Point]] = field(default_factory=dict)
     dirty_tags: set[str] = field(default_factory=set)
+    branch_shape: tuple = ()  # branch structure the series_cache was built from
 
 
 def _is_within_root(candidate: Path, resolved_root: Path) -> bool:
@@ -207,16 +291,9 @@ class LogStore:
                     hit = cached_meta.get((run_name, fname))
                     if hit is not None and hit.size == size and hit.mtime_ns == mtime_ns:
                         # Instant cache hit: no file I/O or decompression!
-                        run_state.files[fname] = _EventFileState(
-                            filename=fname,
-                            path=fpath,
-                            size=size,
-                            mtime_ns=mtime_ns,
-                            max_wall_time=hit.max_wall_time,
-                            max_step=hit.max_step,
-                            tags=set(hit.tags),
-                            series_loaded=False,
-                        )
+                        fstate = _EventFileState(filename=fname, path=fpath)
+                        fstate.apply_meta(hit)
+                        run_state.files[fname] = fstate
                     else:
                         tasks_to_index.append(
                             (run_name, fname, str(fpath), size, mtime_ns, cache_dir_str)
@@ -234,32 +311,12 @@ class LogStore:
                 else:
                     indexed = [index_event_file_worker(t) for t in tasks_to_index]
 
-                new_meta_rows: list[CachedFileMeta] = []
-                for run_name, fname, size, mtime_ns, max_wt, max_step, tags_list in indexed:
-                    run_state = self._runs[run_name]
-                    fpath = discovered_runs[run_name][1][fname]
-                    run_state.files[fname] = _EventFileState(
-                        filename=fname,
-                        path=fpath,
-                        size=size,
-                        mtime_ns=mtime_ns,
-                        max_wall_time=max_wt,
-                        max_step=max_step,
-                        tags=set(tags_list),
-                        series_loaded=False,
-                    )
-                    new_meta_rows.append(
-                        CachedFileMeta(
-                            run_name=run_name,
-                            filename=fname,
-                            size=size,
-                            mtime_ns=mtime_ns,
-                            max_wall_time=max_wt,
-                            max_step=max_step,
-                            tags=tags_list,
-                        )
-                    )
-                self._meta_index.upsert_many(new_meta_rows)
+                for meta in indexed:
+                    fpath = discovered_runs[meta.run_name][1][meta.filename]
+                    fstate = _EventFileState(filename=meta.filename, path=fpath)
+                    fstate.apply_meta(meta)
+                    self._runs[meta.run_name].files[meta.filename] = fstate
+                self._meta_index.upsert_many(indexed)
 
             for run_state in self._runs.values():
                 self._recompute_run_metadata(run_state)
@@ -270,18 +327,12 @@ class LogStore:
     def _recompute_run_metadata(run_state: _RunState) -> None:
         tags: set[str] = set()
         last_wt = 0.0
-        max_step: int | None = None
         for fstate in run_state.files.values():
             tags.update(fstate.tags)
             if fstate.max_wall_time > last_wt:
                 last_wt = fstate.max_wall_time
-            if fstate.max_step is not None and (
-                max_step is None or fstate.max_step > max_step
-            ):
-                max_step = fstate.max_step
         run_state.tags = tags
         run_state.last_wall_time = last_wt
-        run_state.max_step = max_step
 
     def _ensure_run_series_loaded(self, run_state: _RunState) -> None:
         """Lazily load full series data for a single run when first requested."""
@@ -303,7 +354,7 @@ class LogStore:
                     fstate.next_seq_index = int(cached["next_seq_index"])
                     fstate.max_wall_time = float(cached["max_wall_time"])
                     fstate.tag_steps = cached["tag_steps"]
-                    fstate.tags = set(fstate.tag_steps.keys())
+                    fstate.summarize()
                     fstate.series_loaded = True
                     loaded_from_cache = True
                 elif fstate.size >= c_offset:
@@ -325,7 +376,7 @@ class LogStore:
                     self._apply_records_to_file_state(
                         fstate, records, run_state.dirty_tags
                     )
-                fstate.tags = set(fstate.tag_steps.keys())
+                fstate.summarize()
                 fstate.series_loaded = True
                 save_cached_file_state(
                     cache_dir=self.cache_dir,
@@ -342,8 +393,7 @@ class LogStore:
             run_state.dirty_tags.update(fstate.tag_steps.keys())
 
         run_state.series_loaded = True
-        if run_state.dirty_tags:
-            self._rebuild_dirty_tags(run_state)
+        self._recompute_run_metadata(run_state)
 
     def refresh(self, force_full_scan: bool = False) -> None:
         """Refresh runs and incrementally reload only changed event files."""
@@ -461,7 +511,7 @@ class LogStore:
 
             if not run_state.series_loaded:
                 # Run series not loaded in RAM yet: index via worker to keep RAM lean
-                _rn, _fn, _sz, _mt, max_wt, max_step, tags_list = index_event_file_worker(
+                meta = index_event_file_worker(
                     (
                         run_state.run_name,
                         fname,
@@ -471,23 +521,9 @@ class LogStore:
                         str(self.cache_dir) if self.cache_dir is not None else None,
                     )
                 )
-                fstate.size = size
-                fstate.mtime_ns = mtime_ns
-                fstate.max_wall_time = max_wt
-                fstate.max_step = max_step
-                fstate.tags = set(tags_list)
+                fstate.apply_meta(meta)
                 fstate.series_loaded = False
-                updated_meta.append(
-                    CachedFileMeta(
-                        run_name=run_state.run_name,
-                        filename=fname,
-                        size=size,
-                        mtime_ns=mtime_ns,
-                        max_wall_time=max_wt,
-                        max_step=max_step,
-                        tags=tags_list,
-                    )
-                )
+                updated_meta.append(meta)
                 continue
 
             # Run is active in RAM: incrementally tail this file
@@ -513,11 +549,9 @@ class LogStore:
 
             if records:
                 self._apply_records_to_file_state(fstate, records, run_state.dirty_tags)
-                fstate.tags = set(fstate.tag_steps.keys())
-                fstate.max_step = max(
-                    (max(steps.keys()) for steps in fstate.tag_steps.values() if steps),
-                    default=fstate.max_step,
-                )
+            fstate.summarize()
+
+            if records:
                 save_cached_file_state(
                     cache_dir=self.cache_dir,
                     run_name=run_state.run_name,
@@ -529,23 +563,11 @@ class LogStore:
                     max_wall_time=fstate.max_wall_time,
                     tag_steps=fstate.tag_steps,
                 )
-                updated_meta.append(
-                    CachedFileMeta(
-                        run_name=run_state.run_name,
-                        filename=fname,
-                        size=size,
-                        mtime_ns=mtime_ns,
-                        max_wall_time=fstate.max_wall_time,
-                        max_step=fstate.max_step,
-                        tags=sorted(fstate.tags),
-                    )
-                )
+                updated_meta.append(fstate.meta(run_state.run_name))
 
         run_state.max_mtime_ns = max_mtime_ns
 
-        if run_state.series_loaded and (run_state.dirty_tags or deleted_files):
-            self._rebuild_dirty_tags(run_state)
-        elif changed_any:
+        if changed_any:
             self._recompute_run_metadata(run_state)
 
     @staticmethod
@@ -569,86 +591,32 @@ class LogStore:
             dirty_tags.add(rec.tag)
         fstate.max_wall_time = max_wt
 
-    @staticmethod
-    def _rebuild_dirty_tags(run_state: _RunState) -> None:
-        """Resolve duplicate steps across all event files in a run and compute stitched rel_time."""
-        for tag in run_state.dirty_tags:
-            per_file: list[tuple[str, dict[int, tuple[float, int, float]]]] = [
-                (fname, fstate.tag_steps[tag])
-                for fname, fstate in run_state.files.items()
-                if fstate.tag_steps.get(tag)
-            ]
-            if len(per_file) > 1:
-                # Restart detection: keep only the newest file's points
-                # when the newest file (by max wall_time) rewinds almost
-                # all the way back to the first step recorded for this
-                # tag, i.e. the run was restarted under the same name.
-                # A resume from a checkpoint also rewinds, but only by
-                # the gap since the last checkpoint, which is small
-                # relative to the recorded span; that case must fall
-                # through to the wall_time merge below so the earlier
-                # files' points are kept.
-                newest = max(
-                    per_file,
-                    key=lambda it: (
-                        max(wt for wt, _, _ in it[1].values()),
-                        it[0],
-                    ),
-                )
-                n_min = min(newest[1].keys())
-                n_max = max(newest[1].keys())
-                older = [
-                    steps for fname, steps in per_file if fname != newest[0]
-                ]
-                if older:
-                    older_min = min(min(steps.keys()) for steps in older)
-                    older_max = max(max(steps.keys()) for steps in older)
-                    span = older_max - older_min
-                    rewind = older_max - n_min
-                    # The newest file must also still be behind the older
-                    # files' end: once it passes that point it has
-                    # re-logged every step in between, so merging is safe
-                    # and steps only an older file holds stay valid.
-                    if n_max <= older_max and rewind > 0 and (
-                        span == 0 or rewind >= 0.9 * span
-                    ):
-                        per_file = [newest]
-            merged: dict[int, tuple[float, str, int, float]] = {}
-            for fname, f_steps in per_file:
-                for step, (wt, seq_idx, val) in f_steps.items():
-                    prev = merged.get(step)
-                    if prev is None or (wt, fname, seq_idx) > (
-                        prev[0],
-                        prev[1],
-                        prev[2],
-                    ):
-                        merged[step] = (wt, fname, seq_idx, val)
-
-            if merged:
-                ordered = [
-                    (step, data[0], data[1], data[2], data[3])
-                    for step, data in sorted(merged.items(), key=lambda kv: kv[0])
-                ]
-                run_state.series_cache[tag] = _compute_stitched_points(ordered)
-            else:
-                run_state.series_cache.pop(tag, None)
-
+    def _series(
+        self, run_state: _RunState, branch_id: int | None, tag: str
+    ) -> list[Point]:
+        """Composed series of one branch (default: newest), cached until its tag changes."""
+        self._ensure_run_series_loaded(run_state)
+        branches = _build_branches(run_state)
+        shape = tuple(
+            (b.parent and b.parent.id, b.files[0].min_step, *(f.filename for f in b.files))
+            for b in branches
+        )
+        if shape != run_state.branch_shape:
+            run_state.series_cache.clear()
+            run_state.branch_shape = shape
+        elif run_state.dirty_tags:
+            for key in [k for k in run_state.series_cache if k[1] in run_state.dirty_tags]:
+                del run_state.series_cache[key]
         run_state.dirty_tags.clear()
 
-        # Recompute run summary metadata from series_cache
-        last_wt = 0.0
-        max_step: int | None = None
-        for fstate in run_state.files.values():
-            if fstate.max_wall_time > last_wt:
-                last_wt = fstate.max_wall_time
-        for pts in run_state.series_cache.values():
-            if pts:
-                s = pts[-1][0]
-                if max_step is None or s > max_step:
-                    max_step = s
-        run_state.tags = set(run_state.series_cache.keys())
-        run_state.last_wall_time = last_wt
-        run_state.max_step = max_step
+        if not branches:
+            return []
+        if branch_id is None or not 1 <= branch_id <= len(branches):
+            branch_id = len(branches)
+        key = (branch_id, tag)
+        if key not in run_state.series_cache:
+            run_state.series_cache[key] = _compose_points(branches[branch_id - 1], tag)
+        return run_state.series_cache[key]
 
     def get_runs(self) -> list[dict]:
         """Return all runs sorted newest first (last_wall_time desc, tie-break mtime desc)."""
@@ -659,18 +627,29 @@ class LogStore:
                 key=lambda r: (r.last_wall_time, r.max_mtime_ns, r.run_name),
                 reverse=True,
             )
-            return [
-                {
-                    "run": r.run_name,
-                    "last_wall_time": r.last_wall_time,
-                    "max_step": r.max_step,
-                    "tags": sorted(r.tags, key=tag_sort_key),
-                    "files_id": hashlib.md5(
-                        "\n".join(sorted(r.files)).encode()
-                    ).hexdigest()[:12],
-                }
-                for r in sorted_runs
-            ]
+            results: list[dict] = []
+            for r in sorted_runs:
+                branches = _build_branches(r)
+                default = len(branches) or 1
+                results.append(
+                    {
+                        "run": r.run_name,
+                        "last_wall_time": r.last_wall_time,
+                        "max_step": branches[-1].max_step if branches else None,
+                        "tags": sorted(r.tags, key=tag_sort_key),
+                        "branches": [
+                            {
+                                "id": b.id,
+                                "start_wall_time": b.files[0].first_wall_time,
+                                "max_step": b.max_step,
+                                "is_default": b.id == default,
+                            }
+                            for b in branches
+                        ],
+                        "default_branch": default,
+                    }
+                )
+            return results
 
     def get_tags(self) -> list[dict]:
         """Return union of all tags across runs, grouped by prefix and sorted."""
@@ -693,14 +672,14 @@ class LogStore:
 
     def get_series_batch(
         self,
-        requests: list[tuple[str, str, int | None]],
+        requests: list[tuple],
         max_points: int = 1500,
     ) -> list[dict]:
-        """Return deduplicated and LTTB-downsampled series for requested (run, tag) pairs."""
+        """Return deduplicated and LTTB-downsampled series for requested (run, tag, after_step[, branch])."""
         with self._lock:
             self.refresh()
             results: list[dict] = []
-            for run_name, tag, after_step in requests:
+            for run_name, tag, after_step, *branch in requests:
                 run_state = self._runs.get(run_name)
                 if run_state is None:
                     results.append(
@@ -714,10 +693,8 @@ class LogStore:
                     )
                     continue
 
-                # Lazy-load full series for this run only when requested
-                self._ensure_run_series_loaded(run_state)
-
-                full_pts = run_state.series_cache.get(tag, [])
+                # Lazy-loads the run's series only when requested
+                full_pts = self._series(run_state, branch[0] if branch else None, tag)
                 if after_step is not None and full_pts:
                     lo, hi = 0, len(full_pts)
                     while lo < hi:
@@ -749,15 +726,14 @@ class LogStore:
                 )
             return results
 
-    def get_raw_points(self, run_name: str, tag: str) -> list:
+    def get_raw_points(self, run_name: str, tag: str, branch: int | None = None) -> list:
         """Full raw (step, value, wall_time, rel_time) points, no LTTB."""
         with self._lock:
             self.refresh()
             run_state = self._runs.get(run_name)
             if run_state is None:
                 return []
-            self._ensure_run_series_loaded(run_state)
-            return list(run_state.series_cache.get(tag, []))
+            return list(self._series(run_state, branch, tag))
 
     def get_health(self) -> dict:
         with self._lock:

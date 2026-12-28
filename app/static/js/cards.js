@@ -1,7 +1,7 @@
 // Chart cards in the main list: the shared card shell, per-tag and per-view
 // cards, and the grouped list that mounts them.
 import {
-  escapeHtml, formatElapsedHm, formatLatestValue, formatNumber, formatRelHm, formatSpeed, formatStep, makeCardKey, seriesKey
+  escapeHtml, formatElapsedHm, formatLatestValue, formatNumber, formatRelHm, formatSpeed, formatStep, makeCardKey, seriesKey, spreadColors
 } from "./format.js";
 import {
   applyEMA, computeYBoundsForXWindow, frameAxes, nearestPointIndex, nearestPointValue
@@ -48,7 +48,7 @@ export class Card extends ChartPanel {
       return { axes: bounds, shown: bounds };
     }
     const sig = JSON.stringify([xMode, store.outlierMode, store.ema, store.baseRun,
-      axes.map(a => a.seriesList.filter(s => s.visible).map(s => [s.run, s.tag]))]);
+      axes.map(a => a.seriesList.filter(s => s.visible).map(s => [s.run, store.selectedBranch(s.run), s.tag]))]);
     let frame = old;
     if (frame?.sig !== sig) {
       // The limits from before zooming: Base Range clipped X, else all of it
@@ -206,9 +206,9 @@ export class Card extends ChartPanel {
   }
 
   // One row of the latest-value table
-  legendRow(run, tag, base) {
+  legendRow(run, tag, base, style) {
     const store = this.app.store;
-    const pts = store.seriesCache.get(seriesKey(run, tag));
+    const pts = store.seriesCache.get(store.cacheKey(run, tag));
     const isBase = run === store.baseRun;
     const isGlobal = !isBase && store.globalRuns.includes(run);
     let stepStr = "—", valStr = "—", stepAtBaseStr = "—", relAtBaseStr = "—", speedStr = "—";
@@ -226,20 +226,21 @@ export class Card extends ChartPanel {
         const v = nearestPointValue(pts, base.lastRel, 3);
         relAtBaseStr = v !== null ? formatNumber(v) : "—";
       }
-    } else if (!store.seriesCache.has(seriesKey(run, tag))) {
+    } else if (!store.seriesCache.has(store.cacheKey(run, tag))) {
       valStr = "...";
     }
 
     const safeRun = escapeHtml(run);
+    const safeName = escapeHtml(store.displayName(run));
     const badge = isBase
       ? '<span class="pill">Base</span>'
       : (isGlobal ? '<span class="pill pill-global">Global</span>' : "");
     return `
-      <tr class="${store.hiddenRuns.has(run) ? "run-hidden" : ""}" data-run="${safeRun}" data-tag="${escapeHtml(tag)}">
+      <tr class="${(style ? style.hidden : store.hiddenRuns.has(run)) ? "run-hidden" : ""}" data-run="${safeRun}" data-tag="${escapeHtml(tag)}">
         <td>
           <div class="run-cell">
-            ${runControls(store, run)}
-            <span class="run-cell-name" title="${safeRun}">${safeRun}</span>
+            ${runControls(store, run, style)}
+            <span class="run-cell-name" title="${safeName}">${safeName}</span>
             ${badge}
           </div>
         </td>
@@ -479,7 +480,7 @@ export class TagCard extends Card {
     if (!baseEntry || baseEntry.data.length === 0) return none;
     const { store, forecaster } = this.app;
     const baseLast = baseEntry.data[baseEntry.data.length - 1];
-    const fEntry = forecaster.cache.get(seriesKey(store.baseRun, this.tag));
+    const fEntry = forecaster.cache.get(store.cacheKey(store.baseRun, this.tag));
     if (!fEntry || fEntry.lastStep !== baseLast[2]) forecaster.fetch(store.baseRun, this.tag, baseLast[2]);
     if (!(fEntry && fEntry.status === "ok" && fEntry.chunks && fEntry.chunks.length > 0)) {
       return { forecast: computeForecastPoints(baseEntry.data), band: null };
@@ -718,12 +719,13 @@ export class ViewCard extends Card {
       if (!s.data || s.data.length === 0) continue;
       const best = s.data[nearestPointIndex(s.data, axisX, 0)];
       rows.push({
-        name: `${s._tag} / ${s._run}`, color: store.runColor(s._run), ema: best[1], raw: best[4],
-        isBase: s._run === store.baseRun, _ti: s._ti,
+        name: `${s._tag} / ${s._run}`, color: store.viewStyle(this.view, s._tag, s._run).color, ema: best[1], raw: best[4],
+        isBase: s._run === store.baseRun, axis: s.yAxisIndex,
         atText: xMode === "rel" ? `${formatStep(best[2])} steps` : formatRelHm(best[3])
       });
     }
-    rows.sort((a, b) => (a._ti - b._ti) || (b.ema - a.ema));
+    // By value, within each Y axis: values on different axes do not compare
+    rows.sort((a, b) => (a.axis - b.axis) || (b.ema - a.ema));
     return rows;
   }
 
@@ -742,6 +744,13 @@ export class ViewCard extends Card {
     });
     card.dataset.viewId = this.viewId;
     this.$(".tag-title").textContent = this.view.name;
+    this.$(".chart-toolbar").insertAdjacentHTML("beforeend",
+      `<button type="button" class="line-legend${ui.lineLegendOpen ? " expanded" : ""}" aria-expanded="${!!ui.lineLegendOpen}" title="Show the whole legend"></button>`);
+    this.$(".line-legend").addEventListener("click", (e) => {
+      ui.lineLegendOpen = e.currentTarget.classList.toggle("expanded");
+      e.currentTarget.setAttribute("aria-expanded", String(ui.lineLegendOpen));
+      this.markLegendClip();
+    });
 
     const on = (selector, handler) => this.$(selector).addEventListener("click", handler);
 
@@ -760,6 +769,14 @@ export class ViewCard extends Card {
       ui.legendExpanded = !ui.legendExpanded;
       this.$(".latest-table-wrap").classList.toggle("legend-wrap-hidden", !ui.legendExpanded);
       this.$(".legend-toggle-btn").classList.toggle("active", ui.legendExpanded);
+      store.save();
+    });
+
+    this.$(".latest-table th").insertAdjacentHTML("beforeend",
+      ' <button type="button" class="dice-btn" title="New colors for every line" aria-label="New colors for every line">🎲</button>');
+    on(".dice-btn", () => {
+      this.view.colors = {};
+      this.render();
       store.save();
     });
 
@@ -800,6 +817,18 @@ export class ViewCard extends Card {
     this.app.cards.renderViewCards();
   }
 
+  resize() {
+    super.resize();
+    this.markLegendClip(); // the width decides how the legend wraps
+  }
+
+  // Fades the bottom of the toolbar legend while rows are cut off
+  markLegendClip() {
+    const legend = this.$(".line-legend");
+    // A few px over is font metrics, not a hidden row (rows are 14px)
+    legend.classList.toggle("clipped", legend.scrollHeight - legend.clientHeight > 7);
+  }
+
   // Legend heading of one tag; its axis name is clicked to move to the next
   tagHeading(tag) {
     const axis = this.view.axes[tag] || "shared";
@@ -816,7 +845,12 @@ export class ViewCard extends Card {
     const store = this.app.store;
     const ui = this.ui;
     if (ui.collapsed) return;
-    const isHidden = (run) => store.hiddenRuns.has(run);
+    const filled = spreadColors(
+      view.tags.flatMap(tag => store.getDisplayedRuns(tag).map(run => seriesKey(run, tag))), view.colors);
+    if (filled) {
+      view.colors = filled;
+      store.save();
+    }
     const baseRun = store.baseRun;
     const xMode = this.xMode();
     const zoomActive = this.zoomActive();
@@ -824,7 +858,7 @@ export class ViewCard extends Card {
 
     // Base Range clip uses the first tag as the basis
     const firstTag = view.tags[0];
-    const clip = this.cardClip(firstTag, xMode, isHidden);
+    const clip = this.cardClip(firstTag, xMode, (r) => store.viewStyle(view, firstTag, r).hidden);
 
     const series = [];
     const perTag = [];
@@ -832,10 +866,11 @@ export class ViewCard extends Card {
 
     view.tags.forEach((tag, ti) => {
       const base = this.baseSummary(tag);
-      const baseHidden = baseRun ? isHidden(baseRun) : false;
+      const baseHidden = baseRun ? store.viewStyle(view, tag, baseRun).hidden : false;
       const entry = { tag, seriesList: [], base, baseLatestY: baseHidden ? null : base.latestY };
       for (const run of store.getDisplayedRuns(tag)) {
-        const isVisible = !isHidden(run);
+        const style = store.viewStyle(view, tag, run);
+        const isVisible = !style.hidden;
         const data = this.plotData(run, tag, xMode, clip);
         entry.seriesList.push({ visible: isVisible, run, data });
         if (!isVisible) continue;
@@ -847,14 +882,13 @@ export class ViewCard extends Card {
         // (with the raw/halo offsets inside the band), and earlier tags win
         // ties across tags.
         const zVal = store.runZIndex(run, tag) * 1000 - ti * 4;
-        const color = store.runColor(run);
-        const lineType = store.lineType(run);
-        if (store.hasHalo(run)) {
+        const { color, type: lineType, halo } = style;
+        if (halo) {
           series.push({ ...this.haloSeries(`${tag} :: ${run}`, zVal - 1, data), _tag: tag, yAxisIndex: 0 });
         }
         series.push({
           name: `${tag} :: ${run}`,
-          _tag: tag, _run: run, _ti: ti,
+          _tag: tag, _run: run,
           type: "line",
           yAxisIndex: 0, // corrected below once the axis groups are known
           z: zVal,
@@ -869,7 +903,7 @@ export class ViewCard extends Card {
         if (store.ema > 0) {
           series.push({
             name: `${tag} :: ${run} (raw)`,
-            _tag: tag, _run: run, _ti: ti, _raw: true,
+            _tag: tag, _run: run, _raw: true,
             type: "line",
             yAxisIndex: 0,
             z: Math.max(0, zVal - 2),
@@ -911,13 +945,23 @@ export class ViewCard extends Card {
     // Legend: run rows under each tag's heading
     this.$(".latest-tbody").innerHTML = perTag.map(e =>
       this.tagHeading(e.tag) +
-      store.getDisplayedRuns(e.tag).map(run => this.legendRow(run, e.tag, e.base)).join("")
+      store.getDisplayedRuns(e.tag).map(run => this.legendRow(run, e.tag, e.base, store.viewStyle(view, e.tag, run))).join("")
     ).join("");
+
+    const lines = series.filter(s => !s.silent);
+    // Grouped by run in columns; the name is only on the group's first row
+    const runOrder = [...new Set(lines.map(s => s._run))];
+    const byRun = [...lines].sort((a, b) => runOrder.indexOf(a._run) - runOrder.indexOf(b._run));
+    this.$(".line-legend").innerHTML = byRun.map((s, i) =>
+      `<b>${s._run === byRun[i - 1]?._run ? "" : escapeHtml(store.displayName(s._run))}</b>` +
+      `<span>${escapeHtml(s._tag)}</span>` +
+      `<i style="border-top:${s.lineStyle.width}px solid ${s.lineStyle.color}"></i>`
+    ).join("");
+    this.markLegendClip();
 
     const chartEl = this.prepareChart(ui.heightScale);
     if (!chartEl) return;
 
-    const lines = series.filter(s => !s.silent);
     const count = axisGroups.length;
     // Shared goes on the left unless a Left axis is there, then outside it
     const onSide = { left: 0, right: 0 };

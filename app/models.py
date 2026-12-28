@@ -5,14 +5,21 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 
+class BranchSummary(BaseModel):
+    id: int
+    start_wall_time: float
+    max_step: int
+    is_default: bool
+
+
 class RunSummary(BaseModel):
     run: str
     last_wall_time: float
     max_step: int | None
     tags: list[str]
-    # Hash of the run's event-file names; changes exactly when a new file
-    # appears (a restart/resume), never on plain appends to a live file
-    files_id: str = ""
+    # One per step rewind (restart/resume); ids are 1-based, newest is default
+    branches: list[BranchSummary] = Field(default_factory=list)
+    default_branch: int = 1
 
 
 class TagEntry(BaseModel):
@@ -31,6 +38,7 @@ class SeriesItemRequest(BaseModel):
         default=None,
         description="Optional step threshold; if provided, only points with step > after_step are returned.",
     )
+    branch: int | None = None  # None or unknown: the default branch
 
 
 class SeriesBatchRequest(BaseModel):
@@ -50,6 +58,7 @@ class SeriesItemResponse(BaseModel):
 class RawSeriesRequest(BaseModel):
     run: str
     tag: str
+    branch: int | None = None
 
 
 class RawSeriesResponse(BaseModel):

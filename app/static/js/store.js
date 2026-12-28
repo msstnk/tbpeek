@@ -1,6 +1,6 @@
 // Shared view state: what is persisted in localStorage, which
 // runs a tag displays, and how tags are grouped.
-import { hashColor, seriesKey, tagGroupName } from "./format.js";
+import { cacheKey, hashColor, seriesKey, tagGroupName } from "./format.js";
 import { computeBaseRangeBounds } from "./series-math.js";
 import { loadSettings } from "./settings.js";
 
@@ -63,23 +63,67 @@ export class Store {
     this.cardXZoom = new Map();       // cardKey -> {start: 0..100, end: 0..100}
     this.cardYZoom = new Map();       // cardKey -> {start: 0..100, end: 0..100}
     this.cardYFrame = new Map();      // cardKey -> frozen Y axes while zoomed
-    this.seriesCache = new Map();     // seriesKey -> [[step, value, wall_time, rel_time], ...]
+    this.seriesCache = new Map();     // cacheKey -> [[step, value, wall_time, rel_time], ...]
+    this.branchByRun = new Map();     // run -> picked branch id; absent follows the default
     this.hiddenRuns = new Set();      // runs switched off, on every chart
     this.runOrder = [];               // runs dragged in a legend, frontmost first
     this.forecastTags = new Set();    // tag -> Base forecast line visible
     this.cardHeightScale = new Map(); // tag -> 1 | 1.5 | 2
-    this.views = [];                  // [{id, name, tags:[], axes:{tag: "left"|"right"}}]; others are shared
+    this.views = [];                  // [{id, name, tags:[], axes:{tag: "left"|"right"}, colors, lines, hidden}]; the last three by seriesKey
     this.viewUi = new Map();          // viewId -> {xMode, heightScale, legendExpanded, collapsed}
     this.colorOverrides = new Map();  // run -> hex color (set by Reroll or the picker)
     this.lineStyles = new Map();      // run -> "d" | "t" | "h" (dashed, dotted, halo) + width, e.g. "d2"
   }
 
   series(run, tag) {
-    return this.seriesCache.get(seriesKey(run, tag)) || [];
+    return this.seriesCache.get(this.cacheKey(run, tag)) || [];
+  }
+
+  cacheKey(run, tag) {
+    return cacheKey(run, this.selectedBranch(run), tag);
+  }
+
+  selectedBranch(run) {
+    const info = this.runMap.get(run);
+    const picked = this.branchByRun.get(run);
+    return info?.branches?.some(b => b.id === picked) ? picked : info?.default_branch;
+  }
+
+  // Picking the default stores nothing, so the run keeps following the newest branch
+  setBranch(run, id) {
+    if (id === this.runMap.get(run)?.default_branch) this.branchByRun.delete(run);
+    else this.branchByRun.set(run, id);
+    this.dropSeries(run);
+  }
+
+  dropSeries(run) {
+    for (const key of [...this.seriesCache.keys()]) {
+      if (key.split("\0")[0] === run) this.seriesCache.delete(key);
+    }
+  }
+
+  // Name in chart legends: says which branch is drawn when there is a choice
+  displayName(run) {
+    return this.runMap.get(run)?.branches?.length > 1 ? `${run} #${this.selectedBranch(run)}` : run;
   }
 
   runColor(runName) {
     return this.colorOverrides.get(runName) || hashColor(runName);
+  }
+
+  // How one (run, tag) line looks in a view; line style and visibility follow
+  // the run's own until picked there
+  viewStyle(view, tag, run) {
+    const key = seriesKey(run, tag);
+    const picked = view.lines?.[key];
+    const kind = picked || this.lineKind(run);
+    return {
+      color: view.colors?.[key] || this.runColor(run),
+      kind,
+      type: kind === "halo" ? "solid" : kind,
+      halo: picked ? picked === "halo" : this.hasHalo(run),
+      hidden: view.hidden?.[key] ?? this.hiddenRuns.has(run)
+    };
   }
 
   lineKind(run) {
@@ -258,6 +302,7 @@ export class Store {
       views: this.views,
       colorOverrides: colorOverridesObj,
       lineStyles: Object.fromEntries(this.lineStyles),
+      branchByRun: Object.fromEntries(this.branchByRun),
       forecastTags: Array.from(this.forecastTags),
       legendExpanded: Array.from(this.legendExpanded),
       collapsedTags: Array.from(this.collapsedTags),
@@ -318,6 +363,10 @@ export class Store {
     this.baseRangeOnly = Boolean(raw && raw.baseRangeOnly);
     this.tagFilter = raw && ["any", "base", "none"].includes(raw.tagFilter) ? raw.tagFilter : "any";
     this.views = [];
+    const perLine = (obj, vTags, ok) => Object.fromEntries(Object.entries(obj || {}).filter(([key, value]) => {
+      const [run, tag] = key.split("\0");
+      return validRuns.has(run) && vTags.includes(tag) && ok(value);
+    }));
     if (raw && Array.isArray(raw.views)) {
       const validTagSet = new Set(this.tags.map(t => t.tag));
       for (const v of raw.views) {
@@ -331,7 +380,10 @@ export class Store {
           // ownAxes: how views were stored before Shared / Left / Right
           axes: Object.fromEntries(Object.entries(v.axes ||
             Object.fromEntries((v.ownAxes || []).slice(0, 2).map((t, i) => [t, i ? "right" : "left"])))
-            .filter(([t, a]) => vTags.includes(t) && (a === "left" || a === "right")))
+            .filter(([t, a]) => vTags.includes(t) && (a === "left" || a === "right"))),
+          colors: perLine(v.colors, vTags, c => /^#[0-9a-fA-F]{6}$/.test(c)),
+          lines: perLine(v.lines, vTags, k => ["solid", "dashed", "dotted", "halo"].includes(k)),
+          hidden: perLine(v.hidden, vTags, h => typeof h === "boolean")
         });
       }
     }
@@ -362,6 +414,8 @@ export class Store {
     }
     this.hiddenRuns = new Set(Array.isArray(raw?.hiddenRuns) ? raw.hiddenRuns.filter(r => validRuns.has(r)) : []);
     this.runOrder = Array.isArray(raw?.runOrder) ? raw.runOrder.filter(r => validRuns.has(r)) : [];
+    this.branchByRun = new Map(Object.entries(raw?.branchByRun || {})
+      .filter(([run, id]) => validRuns.has(run) && Number.isInteger(id)));
     this.lineStyles = new Map();
     for (const [run, code] of Object.entries(raw?.lineStyles || {})) {
       if (validRuns.has(run) && /^[dth]?([1-6](\.5)?)?$/.test(code) && code) this.lineStyles.set(run, code);

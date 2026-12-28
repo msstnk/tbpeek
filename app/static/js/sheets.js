@@ -140,6 +140,7 @@ export class RunSheet {
       `;
 
       info.appendChild(this.lineControls(r.run));
+      if (r.branches?.length > 1) info.appendChild(this.branchControl(r));
 
       label.appendChild(input);
       label.appendChild(info);
@@ -175,6 +176,30 @@ export class RunSheet {
       store.setLineStyle(run, type.value, width.value);
       this.app.refreshRuns();
     });
+    return box;
+  }
+
+  // Which incarnation of a rewound run is drawn; applied at once. A select
+  // inside the row's label does not toggle the row
+  branchControl({ run, branches }) {
+    const { app } = this;
+    const box = document.createElement("div");
+    box.className = "run-line-style";
+    const el = document.createElement("select");
+    el.className = "tag-filter-select run-branch";
+    el.setAttribute("aria-label", `Branch of ${run}`);
+    for (const b of branches) {
+      const text = `#${b.id} · ${formatTime(b.start_wall_time).slice(-5)} · step ${formatStep(b.max_step)}` +
+        (b.is_default ? " (latest)" : "");
+      el.appendChild(Object.assign(document.createElement("option"), { value: String(b.id), textContent: text }));
+    }
+    el.value = String(app.store.selectedBranch(run));
+    el.addEventListener("change", () => {
+      app.store.setBranch(run, Number(el.value));
+      app.store.save();
+      app.loader.scheduleFetch(); // refetches the dropped series and rerenders
+    });
+    box.appendChild(el);
     return box;
   }
 
@@ -282,6 +307,8 @@ export class ViewSheet {
       dom.viewSheetDelete.style.display = "none";
       dom.viewSheetConfirm.textContent = "Next";
     }
+    // Frozen at open time, as in the run sheet: toggling never reshuffles
+    this.frontTags = new Set(this.draftTags);
     this.renderList();
     dom.viewSheetBackdrop.classList.add("open");
   }
@@ -298,7 +325,8 @@ export class ViewSheet {
     const { dom, store } = this.app;
     const q = dom.viewSheetSearch.value.trim().toLowerCase();
     const frag = document.createDocumentFragment();
-    for (const t of store.tags) {
+    const ordered = [...store.tags].sort((a, b) => this.frontTags.has(b.tag) - this.frontTags.has(a.tag));
+    for (const t of ordered) {
       if (q && !t.tag.toLowerCase().includes(q)) continue;
       const label = document.createElement("label");
       label.className = "run-option";

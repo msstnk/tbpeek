@@ -616,6 +616,35 @@ button, input, select {
   color: var(--accent);
 }
 
+/* View card: run x tag legend at the right end of the toolbar */
+.view-card .chart-toolbar { align-items: flex-start; }
+
+.line-legend {
+  flex: 1 1 300px; /* takes its own row when the buttons leave less */
+  min-width: 0;
+  max-height: 48px; /* three rows, with room for taller fallback fonts */
+  overflow: hidden;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text);
+  font-size: 11px;
+  line-height: 14px;
+  display: grid;
+  grid-template-columns: auto auto 14px; /* run | tag | line */
+  justify-content: end;
+  align-content: start;
+  column-gap: 8px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.line-legend.expanded { max-height: none; }
+.line-legend.clipped:not(.expanded) { mask-image: linear-gradient(#000 calc(100% - 18px), transparent); }
+
+.line-legend i { align-self: center; }
+
 /* Chart area */
 .chart-container {
   width: 100%;
@@ -1031,6 +1060,15 @@ button, input, select {
 label.run-ctl {
   cursor: pointer;
 }
+.dice-btn {
+  margin-left: 6px;
+  padding: 0 4px;
+  border: none;
+  background: none;
+  font-size: 14px;
+  cursor: pointer;
+}
+
 .axis-pick {
   margin-left: 8px;
   padding: 0 4px;

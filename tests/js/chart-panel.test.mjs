@@ -48,7 +48,7 @@ test("a pinch leaves the Y limits alone until the fingers lift", () => {
 test("zooming freezes the Y axis on what was shown, with the outliers in reach", () => {
   const store = {
     outlierMode: 2, ema: 0, baseRun: "a", settings: defaultSettings(),
-    cardZoomActive: new Set(), cardYZoom: new Map(), cardYFrame: new Map()
+    cardZoomActive: new Set(), cardYZoom: new Map(), cardYFrame: new Map(), selectedBranch: () => 1
   };
   const card = Object.create(Card.prototype, {
     app: { value: { store } }, key: { value: "k" }, baseRangeZoom: { value: () => null }
