@@ -17,6 +17,7 @@ export class RunSheet {
     this.targetTag = null;
     this.draftSet = new Set();
     this.draftBase = null;
+    this.frontRuns = [];
   }
 
   bind() {
@@ -55,6 +56,11 @@ export class RunSheet {
       this.draftSet = new Set(store.A[targetTag] || []);
     }
     dom.runSheetReroll.style.display = mode === "global" ? "" : "none";
+    // The runs selected at open time are listed first, in every mode. The
+    // set is frozen here, so toggling inside the sheet never reshuffles it
+    this.frontRuns = mode === "base" ? [store.baseRun]
+      : mode === "global" ? [...store.globalRuns]
+      : [...(store.A[targetTag] || [])];
 
     this.renderList();
     dom.runSheetBackdrop.classList.add("open");
@@ -85,8 +91,12 @@ export class RunSheet {
       return;
     }
 
+    const front = new Map(this.frontRuns.map((name, i) => [name, i]));
+    const ordered = front.size === 0 ? filtered
+      : [...filtered].sort((a, b) => (front.get(a.run) ?? 1e9) - (front.get(b.run) ?? 1e9));
+
     const frag = document.createDocumentFragment();
-    for (const r of filtered) {
+    for (const r of ordered) {
       const label = document.createElement("label");
       label.className = "run-option";
 

@@ -165,6 +165,8 @@ export class Card extends ChartPanel {
     });
   }
 
+  toggleZoom() { this.$(".zoom-toggle-btn").click(); }
+
   // A pinch on an unzoomed card switches Zoom on, like the button does
   beginPinch() {
     if (!super.beginPinch()) return false;

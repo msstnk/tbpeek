@@ -10,6 +10,9 @@ class RunSummary(BaseModel):
     last_wall_time: float
     max_step: int | None
     tags: list[str]
+    # Hash of the run's event-file names; changes exactly when a new file
+    # appears (a restart/resume), never on plain appends to a live file
+    files_id: str = ""
 
 
 class TagEntry(BaseModel):

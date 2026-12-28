@@ -17,6 +17,8 @@ export class DetailModal extends ChartPanel {
   setXZoom(z) { this.xZoom = z; }
   setYZoom(z) { this.yZoom = z; }
   getYZoom() { return this.yZoom; }
+  // The modal has no unzoomed mode: a right click resets the zoom
+  toggleZoom() { this.app.dom.detailResetZoomBtn.click(); }
   autoRescaleY() { return this.app.dom.detailYScale.value === "auto" && !!this.dataCache; }
 
   bind() {

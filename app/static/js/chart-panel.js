@@ -2,13 +2,14 @@
 // modal): chart lifetime, dataZoom with Y auto-rescale, axes, tooltip and
 // the nearest-point highlight.
 import { formatNumber, formatRelHm, formatStep } from "./format.js";
+import { bindMouse } from "./mouse.js";
 import { bindPinch } from "./pinch.js";
 import {
   alignedAxisScale, buildProtectedYs, computeBaseRangeBounds, computeYBoundsForXWindow, nearestPointIndex
 } from "./series-math.js";
 import {
   buildTooltipHtml, buildTooltipRows, hideTouchTip, installTooltipClickToggle,
-  isNarrowViewport, restoreTooltipOnLeave, showTouchTip
+  isNarrowViewport, resetTooltip, showTouchTip, tooltipState
 } from "./tooltip.js";
 
 const HOVER_MS = 100;
@@ -30,6 +31,7 @@ export class ChartPanel {
   getYZoom() { throw new Error("not implemented"); }
   setXZoom() { throw new Error("not implemented"); }
   setYZoom() { throw new Error("not implemented"); }
+  toggleZoom() { throw new Error("not implemented"); }
   // yAxis patch for a datazoom rescale; null = leave the chart alone
   yAxisPatch([b]) { return b ? { min: b.min, max: b.max } : null; }
   tooltipRows(lines, axisX, xMode) {
@@ -42,6 +44,7 @@ export class ChartPanel {
     this.chart = echarts.init(el, null, { renderer: "canvas" });
     installTooltipClickToggle(this.chart);
     this.chart.on("datazoom", () => this.onDataZoom());
+    if (!el.dataset.pinch) bindMouse(el, this); // bindPinch marks a bound box
     bindPinch(el, this);
   }
 
@@ -216,10 +219,11 @@ export class ChartPanel {
 
   dataZoomOption(xZoom, yZoom, yAxisIndex, xSlider, ySlider) {
     const p = this.zoomPrefix;
-    // On touch, panning is hold-and-move (pinch.js), not ECharts' instant drag
+    // A plain drag selects a zoom box (mouse.js); on touch, panning is
+    // hold-and-move (pinch.js)
     const touch = !!globalThis.matchMedia?.("(pointer: coarse)").matches;
     return [
-      { id: `${p}_x_in`, moveOnMouseMove: !touch, type: "inside", xAxisIndex: 0, start: xZoom.start, end: xZoom.end, filterMode: "none" },
+      { id: `${p}_x_in`, moveOnMouseMove: touch ? false : "shift", type: "inside", xAxisIndex: 0, start: xZoom.start, end: xZoom.end, filterMode: "none" },
       { id: `${p}_x_sl`, type: "slider", xAxisIndex: 0, start: xZoom.start, end: xZoom.end, handleSize: "120%", ...xSlider },
       {
         id: `${p}_y_sl`, type: "slider", yAxisIndex, start: yZoom.start, end: yZoom.end,
@@ -237,6 +241,7 @@ export class ChartPanel {
     const { dark } = this.theme();
     const narrow = isNarrowViewport();
     return {
+      ...tooltipState(this.chart?.__tip), // survives the re-render of a poll
       trigger: "axis",
       confine: true,
       appendToBody: true,
@@ -313,13 +318,13 @@ export class ChartPanel {
         .filter(s => s.data && s.data.length > 0)
         .map(s => ({ seriesName: s.name, dataIndex: nearestPointIndex(s.data, axisX, 0) }));
       if (marked.length > 0) chart.dispatchAction({ type: "highlight", batch: marked });
-      if (isNarrowViewport() && !chart.__tipSuppressed) {
+      if (isNarrowViewport() && chart.__tip !== 2) {
         showTouchTip(anchorEl, this.headerFor(xMode, axisX), this.tooltipRows(lines, axisX, xMode), this.app.store.ema > 0);
       }
     };
     chart.off("updateAxisPointer");
     chart.on("updateAxisPointer", (params) => {
-      if (!params.axesInfo || params.axesInfo.length === 0) return;
+      if (chart.__tip === 1 || !params.axesInfo || params.axesInfo.length === 0) return;
       axisX = params.axesInfo[0].value;
       timer ??= setTimeout(draw, Math.max(0, last + HOVER_MS - performance.now()));
     });
@@ -328,7 +333,7 @@ export class ChartPanel {
       cancel();
       shown = undefined;
       downplay();
-      restoreTooltipOnLeave(chart);
+      resetTooltip(chart);
       hideTouchTip();
     });
   }

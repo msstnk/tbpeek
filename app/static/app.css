@@ -197,6 +197,24 @@ button, input, select {
   font-size: 14px;
 }
 
+.bar-row-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.search-input-sm {
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.status-line-filter {
+  justify-content: flex-start;
+}
+
 .ema-box {
   display: flex;
   align-items: center;
@@ -1022,4 +1040,13 @@ label.run-ctl {
   font-size: 11px;
   font-weight: 400;
   cursor: pointer;
+}
+
+/* Mouse drag-to-zoom selection */
+.zoom-box {
+  position: fixed;
+  z-index: 100;
+  pointer-events: none;
+  border: 1px solid #3b82f6;
+  background: rgba(59, 130, 246, 0.18);
 }
