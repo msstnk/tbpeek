@@ -12,6 +12,7 @@ Startup optimization:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import threading
 import time
@@ -664,6 +665,9 @@ class LogStore:
                     "last_wall_time": r.last_wall_time,
                     "max_step": r.max_step,
                     "tags": sorted(r.tags, key=tag_sort_key),
+                    "files_id": hashlib.md5(
+                        "\n".join(sorted(r.files)).encode()
+                    ).hexdigest()[:12],
                 }
                 for r in sorted_runs
             ]

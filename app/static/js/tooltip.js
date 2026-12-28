@@ -1,4 +1,4 @@
-// Tooltip body, the narrow-screen touch panel, and click-to-hide.
+// Tooltip body, the narrow-screen touch panel, and click to pin / hide.
 import { escapeHtml, formatNumber, formatRelHm, formatStep } from "./format.js";
 import { nearestPointIndex } from "./series-math.js";
 
@@ -76,26 +76,34 @@ export function isTouchTipOpen() {
   return touchTip()?.style.display === "block";
 }
 
-// Clicking a chart hides its tooltip until the next click, or until the
-// pointer leaves the chart (the per-render globalout handlers restore it
-// via restoreTooltipOnLeave).
+// chart.__tip, cycled by left clicks in the plot: 0 follows the pointer,
+// 1 pinned, 2 hidden. Leaving the chart goes back to 0.
+export function tooltipState(state = 0) {
+  return { showContent: state !== 2, triggerOn: state === 1 ? "none" : "mousemove|click" };
+}
+
+function setTooltipState(chart, state) {
+  chart.__tip = state;
+  chart.setOption({ tooltip: tooltipState(state) });
+  if (state !== 1) chart.dispatchAction({ type: "hideTip" });
+}
+
 export function installTooltipClickToggle(chart) {
-  chart.getZr().on("click", () => {
-    if (chart.__tipSuppressed) {
-      chart.__tipSuppressed = false;
-      chart.setOption({ tooltip: { showContent: true } });
-    } else {
-      chart.__tipSuppressed = true;
-      chart.dispatchAction({ type: "hideTip" });
-      chart.setOption({ tooltip: { showContent: false } });
-      hideTouchTip();
-    }
+  chart.getZr().on("click", (e) => {
+    if (!chart.containPixel("grid", [e.offsetX, e.offsetY])) return;
+    let next = ((chart.__tip || 0) + 1) % 3;
+    if (next === 1 && e.event?.zrByTouch) next = 2; // a tap only shows / hides
+    setTooltipState(chart, next);
+    if (next === 2) hideTouchTip();
   });
 }
 
-export function restoreTooltipOnLeave(chart) {
-  if (chart.__tipSuppressed) {
-    chart.__tipSuppressed = false;
-    chart.setOption({ tooltip: { showContent: true } });
-  }
+export function hideTooltip(chart) {
+  if (chart.__tip === 2) return;
+  setTooltipState(chart, 2);
+  hideTouchTip();
+}
+
+export function resetTooltip(chart) {
+  if (chart.__tip) setTooltipState(chart, 0);
 }

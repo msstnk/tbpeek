@@ -26,8 +26,6 @@
       <details id="appMenu" class="app-menu">
         <summary class="btn" aria-label="Menu" title="Menu">☰</summary>
         <div class="app-menu-list">
-          <button id="autoRefreshBtn" class="btn btn-toggle-on auto-btn" type="button" aria-pressed="true"><span id="autoLabel">Auto</span><span id="pollProgress" class="poll-progress" title="Time until next auto reload"><span id="pollProgressFill" class="poll-progress-fill"></span></span></button>
-          <button id="reloadBtn" class="btn" type="button" title="Reload runs, tags and visible series now">Reload</button>
           <button id="newViewBtn" class="btn" type="button">+ View</button>
           <button id="expandAllBtn" class="btn" type="button">Expand All</button>
           <button id="collapseAllBtn" class="btn" type="button">Collapse All</button>
@@ -37,13 +35,16 @@
       </details>
     </div>
     <div class="bar-row-wrap">
-      <input id="tagSearchInput" class="search-input" type="search" placeholder="Search tags..." autocomplete="off">
       <button id="hideOutliersBtn" class="btn" type="button" title="Cycle outlier suppression: Off → Base (protect base run latest) → All (protect all runs window-latest)">Outliers: Off</button>
       <button id="baseRangeBtn" class="btn" type="button" aria-pressed="false" title="Clip X-axis and Y-scaling to the Base Run range">Base Range</button>
       <div class="ema-box" title="Log-scaled TensorBoard EMA smoothing weight (0.000 to 0.999)">
         <label for="emaSlider">EMA</label>
         <input id="emaSlider" type="range" min="0" max="100" step="1" value="0">
         <span id="emaValue" class="ema-val mono">0.000</span>
+      </div>
+      <div class="bar-row-right">
+        <button id="autoRefreshBtn" class="btn btn-toggle-on auto-btn" type="button" aria-pressed="true"><span id="autoLabel">Auto</span><span id="pollProgress" class="poll-progress" title="Time until next auto reload"><span id="pollProgressFill" class="poll-progress-fill"></span></span></button>
+        <button id="reloadBtn" class="btn" type="button" title="Reload runs, tags and visible series now">Reload</button>
       </div>
     </div>
     <button id="newRunBanner" class="new-run-banner" type="button">
@@ -59,7 +60,7 @@
       <span id="statusSummary">Loading...</span>
       <span id="lastUpdated" class="mono"></span>
     </div>
-    <div class="status-line">
+    <div class="status-line status-line-filter">
       <label class="tag-filter-label" for="tagFilterSelect">Filter:
         <select id="tagFilterSelect" class="tag-filter-select">
           <option value="any">Any run</option>
@@ -67,6 +68,7 @@
           <option value="none">No filter</option>
         </select>
       </label>
+      <input id="tagSearchInput" class="search-input search-input-sm" type="search" placeholder="Search tags..." autocomplete="off">
     </div>
   </div>
   <div id="cardList"></div>

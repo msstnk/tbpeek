@@ -18,6 +18,7 @@ export class DataLoader {
     this.app = app;
     this.env = { ...browserEnv, ...env };
     this.knownRuns = new Set();
+    this.runFilesId = new Map();
     this.pendingKeys = new Set();
     this.debounceTimer = null;
     this.metadataInFlight = false;
@@ -136,6 +137,21 @@ export class DataLoader {
     const prevTagList = tagList();
     store.runs = runs;
     store.runMap = new Map(runs.map(r => [r.run, r]));
+
+    // A new event file means the run was restarted or resumed: the resume
+    // re-logs the steps since the last checkpoint with new values, and the
+    // server's merge now prefers those for steps the cache already holds.
+    // The incremental append below can never revise them, so drop the run's
+    // cached series and let them refetch in full.
+    for (const r of runs) {
+      const prevId = this.runFilesId.get(r.run);
+      if (prevId !== undefined && prevId !== r.files_id) {
+        for (const key of [...store.seriesCache.keys()]) {
+          if (key.split("\0")[0] === r.run) store.seriesCache.delete(key);
+        }
+      }
+      this.runFilesId.set(r.run, r.files_id);
+    }
     store.tags = tags;
 
     dom.lastUpdated.textContent = new Date().toTimeString().slice(0, 8);
