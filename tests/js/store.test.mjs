@@ -49,8 +49,8 @@ test("base range zoom uses the card's X mode and every plotted tag", () => {
   const { store } = makeStore();
   store.baseRun = "old";
   // rows: [step, value, wall_time, rel_time]
-  store.seriesCache.set("old\0val/loss", [[0, 1, 0, 0], [100, 1, 0, 50]]);
-  store.seriesCache.set("old\0lr", [[0, 1, 0, 0], [400, 1, 0, 100]]);
+  store.seriesCache.set(store.cacheKey("old", "val/loss"), [[0, 1, 0, 0], [100, 1, 0, 50]]);
+  store.seriesCache.set(store.cacheKey("old", "lr"), [[0, 1, 0, 0], [400, 1, 0, 100]]);
   assert.deepEqual(store.computeBaseRangeZoom(["val/loss", "lr"], "step"), { start: 0, end: 25 });
   assert.deepEqual(store.computeBaseRangeZoom(["val/loss", "lr"], "rel"), { start: 0, end: 50 });
   assert.deepEqual(store.computeBaseRangeZoom(["val/loss"], "step"), { start: 0, end: 100 });
@@ -104,4 +104,26 @@ test("dragging reorders runs under a fixed Base, and the order is saved", () => 
   b.load();
   b.globalRuns = ["a", "b"];
   assert.deepEqual(b.getDisplayedRuns("lr"), ["base", "b", "a"]);
+});
+
+test("the picked branch keys the cache, is saved, and the default keeps following", () => {
+  const branches = [{ id: 1 }, { id: 2 }];
+  const a = makeStore();
+  a.store.runMap = new Map([["old", { run: "old", branches, default_branch: 2 }]]);
+  a.store.load();
+  assert.equal(a.store.cacheKey("old", "lr"), "old\x002\x00lr");
+  a.store.seriesCache.set(a.store.cacheKey("old", "lr"), [[1, 1, 0, 0]]);
+  a.store.setBranch("old", 1);
+  assert.equal(a.store.seriesCache.size, 0);
+  assert.equal(a.store.cacheKey("old", "lr"), "old\x001\x00lr");
+  assert.equal(a.store.displayName("old"), "old #1");
+  a.store.save();
+  const b = makeStore(a.storage).store;
+  b.runMap = a.store.runMap;
+  b.load();
+  assert.equal(b.selectedBranch("old"), 1);
+  b.setBranch("old", 2);
+  b.runMap.get("old").default_branch = 3;
+  b.runMap.get("old").branches.push({ id: 3 });
+  assert.equal(b.selectedBranch("old"), 3);
 });

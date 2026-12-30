@@ -181,6 +181,7 @@ export class DetailModal extends ChartPanel {
         legend: {
           type: "scroll",
           top: 2,
+          formatter: (run) => store.displayName(run),
           textStyle: { color: axisColor, fontSize: 11 },
           data: runs,
           selected: Object.fromEntries(runs.map(r => [r, !store.hiddenRuns.has(r)]))

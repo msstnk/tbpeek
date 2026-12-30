@@ -1,7 +1,8 @@
 """Two-tier persistent disk cache and multiprocessing worker for instant startup.
 
 Tier 1 — Lightweight SQLite metadata index (`meta_index.sqlite` in cache_dir):
-    Stores `(run_name, filename, size, mtime_ns, max_wall_time, max_step, tags_json)`.
+    Stores `(run_name, filename, size, mtime_ns, max_wall_time, max_step, tags_json,
+    min_step, first_wall_time)`.
     On warm startup, unchanged files (matching `size` and `mtime_ns`) are resolved
     in a single SQL query with ZERO event-file reads and ZERO series decompression.
 
@@ -27,7 +28,8 @@ from typing import Any
 
 from app.tfevents import read_event_file_incremental
 
-CACHE_FORMAT_VERSION = 3
+CACHE_FORMAT_VERSION = 1
+_META_TABLE = f"meta_v{CACHE_FORMAT_VERSION}"
 
 
 @dataclass(slots=True)
@@ -39,14 +41,16 @@ class CachedFileMeta:
     max_wall_time: float
     max_step: int | None
     tags: list[str]
+    min_step: int | None
+    first_wall_time: float
 
 
-def default_cache_dir_for_logdir(resolved_root: Path) -> Path:
+def default_cache_dir_for_logdir(resolved_root: Path | str) -> Path:
     """Return a deterministic cache directory outside logdir."""
     xdg = os.environ.get("XDG_CACHE_HOME")
     base = Path(xdg) if xdg else Path.home() / ".cache"
     digest = hashlib.sha256(str(resolved_root).encode("utf-8")).hexdigest()[:16]
-    return base / "tb_mobile_viewer" / digest
+    return base / "tbpeek" / digest
 
 
 def _cache_file_path(cache_dir: Path, run_name: str, filename: str) -> Path:
@@ -75,8 +79,8 @@ class MetaIndexCache:
         try:
             with self._connect() as conn:
                 conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS file_meta (
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {_META_TABLE} (
                         run_name TEXT NOT NULL,
                         filename TEXT NOT NULL,
                         size INTEGER NOT NULL,
@@ -84,7 +88,8 @@ class MetaIndexCache:
                         max_wall_time REAL NOT NULL,
                         max_step INTEGER,
                         tags_json TEXT NOT NULL,
-                        format_version INTEGER NOT NULL,
+                        min_step INTEGER,
+                        first_wall_time REAL NOT NULL,
                         PRIMARY KEY (run_name, filename)
                     )
                     """
@@ -99,14 +104,13 @@ class MetaIndexCache:
         try:
             with self._connect() as conn:
                 rows = conn.execute(
+                    f"""
+                    SELECT run_name, filename, size, mtime_ns, max_wall_time, max_step, tags_json,
+                           min_step, first_wall_time
+                    FROM {_META_TABLE}
                     """
-                    SELECT run_name, filename, size, mtime_ns, max_wall_time, max_step, tags_json
-                    FROM file_meta
-                    WHERE format_version = ?
-                    """,
-                    (CACHE_FORMAT_VERSION,),
                 ).fetchall()
-            for run_name, filename, size, mtime_ns, max_wt, max_step, tags_json in rows:
+            for run_name, filename, size, mtime_ns, max_wt, max_step, tags_json, min_step, first_wt in rows:
                 try:
                     tags = json.loads(tags_json)
                     if not isinstance(tags, list):
@@ -121,6 +125,8 @@ class MetaIndexCache:
                     max_wall_time=float(max_wt),
                     max_step=int(max_step) if max_step is not None else None,
                     tags=tags,
+                    min_step=int(min_step) if min_step is not None else None,
+                    first_wall_time=float(first_wt),
                 )
         except sqlite3.Error:
             return {}
@@ -132,10 +138,11 @@ class MetaIndexCache:
         try:
             with self._connect() as conn:
                 conn.executemany(
-                    """
-                    INSERT OR REPLACE INTO file_meta
-                        (run_name, filename, size, mtime_ns, max_wall_time, max_step, tags_json, format_version)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    f"""
+                    INSERT OR REPLACE INTO {_META_TABLE}
+                        (run_name, filename, size, mtime_ns, max_wall_time, max_step, tags_json,
+                         min_step, first_wall_time)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -146,7 +153,8 @@ class MetaIndexCache:
                             m.max_wall_time,
                             m.max_step,
                             json.dumps(m.tags),
-                            CACHE_FORMAT_VERSION,
+                            m.min_step,
+                            m.first_wall_time,
                         )
                         for m in items
                     ],
@@ -232,13 +240,16 @@ def save_cached_file_state(
 
 def index_event_file_worker(
     args: tuple[str, str, str, int, int, str | None],
-) -> tuple[str, str, int, int, float, int | None, list[str]]:
+    resume: bool = False,
+) -> CachedFileMeta:
     """Top-level picklable worker for ProcessPoolExecutor startup indexing.
 
-    Parses the event file (resuming from disk cache offset if appended),
-    writes the full parsed state to the per-file disk cache, and returns
-    ONLY lightweight metadata `(run, filename, size, mtime_ns, max_wall_time, max_step, tags)`
+    Parses the event file, writes the full parsed state to the per-file disk cache, and returns
+    ONLY lightweight metadata (`CachedFileMeta`)
     so startup stays fast and memory-light even across 100+ large runs.
+
+    A cache whose size or mtime differs is discarded, unless `resume` (a file
+    that grew while we were running): then only the appended part is read.
     """
     run_name, filename, fpath_str, size, mtime_ns, cache_dir_str = args
     fpath = Path(fpath_str)
@@ -257,9 +268,8 @@ def index_event_file_worker(
         if c_size == size and c_mtime == mtime_ns and c_offset == size:
             tag_steps = cached["tag_steps"]
             max_wt = float(cached["max_wall_time"])
-            max_step = _compute_max_step(tag_steps)
-            return (run_name, filename, size, mtime_ns, max_wt, max_step, sorted(tag_steps.keys()))
-        if size >= c_offset:
+            return _file_meta(run_name, filename, size, mtime_ns, max_wt, tag_steps)
+        if resume and size >= c_offset:
             offset = c_offset
             next_seq = int(cached["next_seq_index"])
             max_wt = float(cached["max_wall_time"])
@@ -296,17 +306,40 @@ def index_event_file_worker(
         tag_steps=tag_steps,
     )
 
-    max_step = _compute_max_step(tag_steps)
-    return (run_name, filename, size, mtime_ns, max_wt, max_step, sorted(tag_steps.keys()))
+    return _file_meta(run_name, filename, size, mtime_ns, max_wt, tag_steps)
 
 
-def _compute_max_step(
+def step_bounds(
     tag_steps: dict[str, dict[int, tuple[float, int, float]]],
-) -> int | None:
-    max_s: int | None = None
-    for steps in tag_steps.values():
-        if steps:
-            s = max(steps.keys())
-            if max_s is None or s > max_s:
-                max_s = s
-    return max_s
+) -> tuple[int | None, int | None, float]:
+    """(min_step, max_step, first_wall_time) across all tags of one event file."""
+    filled = [steps for steps in tag_steps.values() if steps]
+    if not filled:
+        return None, None, 0.0
+    return (
+        min(min(steps) for steps in filled),
+        max(max(steps) for steps in filled),
+        min(min(p[0] for p in steps.values()) for steps in filled),
+    )
+
+
+def _file_meta(
+    run_name: str,
+    filename: str,
+    size: int,
+    mtime_ns: int,
+    max_wall_time: float,
+    tag_steps: dict[str, dict[int, tuple[float, int, float]]],
+) -> CachedFileMeta:
+    min_step, max_step, first_wall_time = step_bounds(tag_steps)
+    return CachedFileMeta(
+        run_name=run_name,
+        filename=filename,
+        size=size,
+        mtime_ns=mtime_ns,
+        max_wall_time=max_wall_time,
+        max_step=max_step,
+        tags=sorted(tag_steps),
+        min_step=min_step,
+        first_wall_time=first_wall_time,
+    )

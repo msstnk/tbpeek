@@ -1,4 +1,3 @@
-import { seriesKey } from "./format.js";
 
 // Client-side trend forecast with the trend-pred ONNX model
 // (onnxruntime-web, WASM). Preprocessing and restoration port
@@ -237,7 +236,7 @@ export class Forecaster {
     this.app = app;
     this.env = { ...browserEnv, ...env };
     this.modelTs = modelTs;
-    this.cache = new Map(); // seriesKey -> {status, lastStep, chunks, line}
+    this.cache = new Map(); // cacheKey -> {status, lastStep, chunks, line}
     this.inFlight = new Set();
     this.sessionPromise = null;
   }
@@ -256,7 +255,8 @@ export class Forecaster {
   }
 
   fetch(run, tag, lastStep) {
-    const key = seriesKey(run, tag);
+    const branch = this.app.store.selectedBranch(run);
+    const key = this.app.store.cacheKey(run, tag);
     if (this.inFlight.has(key)) return;
     this.inFlight.add(key);
     (async () => {
@@ -264,7 +264,7 @@ export class Forecaster {
         const res = await this.env.fetch("/api/raw-series", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ run, tag })
+          body: JSON.stringify({ run, tag, branch })
         });
         if (!res.ok) throw new Error(`raw-series ${res.status}`);
         const body = await res.json();

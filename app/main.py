@@ -35,7 +35,7 @@ class _RevalidatedStaticFiles(StaticFiles):
 
 
 def create_app(
-    logdir: str | Path,
+    logdir: str | Path | list[str],
     min_rescan_interval: float = 1.0,
     cache_dir: str | Path | None = "auto",
     workers: int = 0,
@@ -86,7 +86,7 @@ def create_app(
 
     @app.post("/api/series", response_model=list[SeriesItemResponse])
     def post_series(body: SeriesBatchRequest) -> list[SeriesItemResponse]:
-        reqs = [(item.run, item.tag, item.after_step) for item in body.requests]
+        reqs = [(item.run, item.tag, item.after_step, item.branch) for item in body.requests]
         items = store.get_series_batch(reqs, max_points=body.max_points)
         return [SeriesItemResponse(**item) for item in items]
 
@@ -94,7 +94,7 @@ def create_app(
     def post_raw_series(body: RawSeriesRequest) -> RawSeriesResponse:
         # Raw points for client-side forecast inference: no LTTB, and the
         # tail cap matches the model's maximum input length.
-        points = store.get_raw_points(body.run, body.tag)
+        points = store.get_raw_points(body.run, body.tag, body.branch)
         total = len(points)
         return RawSeriesResponse(
             run=body.run, tag=body.tag, points=points[-10240:], total_points=total

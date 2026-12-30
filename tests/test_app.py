@@ -7,9 +7,12 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fastapi.testclient import TestClient
 
+from app.__main__ import build_parser
+from app.config import config_path, create_config, load_settings, split_bind
 from app.lttb import lttb_downsample
 from app.main import create_app
 from app.store import LogStore
@@ -75,13 +78,15 @@ class TestTensorBoardMobileViewer(unittest.TestCase):
             )
 
             store = LogStore(root, min_rescan_interval=0.0, cache_dir=None, workers=1)
-            res = store.get_series_batch([("resumed_run", "train/loss", None)])
+            res = store.get_series_batch([("resumed_run", "train/loss", None, None)])
             pts = res[0]["points"]
-            self.assertEqual([p[0] for p in pts], [1, 2, 3, 4])
+            # The second file rewinds to step 1: a new branch sharing nothing
+            self.assertEqual([p[0] for p in pts], [1, 2, 4])
             self.assertAlmostEqual(pts[0][1], 1.2, places=5)
             self.assertAlmostEqual(pts[1][1], 2.8, places=5)
-            self.assertAlmostEqual(pts[2][1], 3.9, places=5)
-            self.assertAlmostEqual(pts[3][1], 0.4, places=5)
+            old = store.get_series_batch([("resumed_run", "train/loss", None, 1)])[0]["points"]
+            self.assertEqual([p[0] for p in old], [1, 2, 3])
+            self.assertAlmostEqual(old[2][1], 3.9, places=5)  # later record wins
 
     def test_stitched_continuous_relative_time_across_split_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -105,7 +110,7 @@ class TestTensorBoardMobileViewer(unittest.TestCase):
             )
 
             store = LogStore(root, min_rescan_interval=0.0, cache_dir=None, workers=1)
-            pts = store.get_series_batch([("paused_run", "train/loss", None)])[0]["points"]
+            pts = store.get_series_batch([("paused_run", "train/loss", None, None)])[0]["points"]
             self.assertEqual([p[3] for p in pts], [0.0, 10.0, 20.0, 30.0, 40.0])
 
     def test_two_tier_sqlite_meta_cache_and_lazy_series_loading(self) -> None:
@@ -146,11 +151,33 @@ class TestTensorBoardMobileViewer(unittest.TestCase):
             self.assertEqual(runs_meta["run_1"]["max_step"], 2)
 
             # Requesting series for run_0 loads ONLY run_0 lazily
-            pts0 = store2.get_series_batch([("run_0", "train/loss", None)])[0]["points"]
+            pts0 = store2.get_series_batch([("run_0", "train/loss", None, None)])[0]["points"]
             self.assertEqual([p[0] for p in pts0], [1, 2, 3])
             self.assertAlmostEqual(pts0[-1][1], 0.5, places=5)
             self.assertTrue(store2._runs["run_0"].series_loaded)
             self.assertFalse(store2._runs["run_1"].series_loaded)
+
+    def test_rewritten_file_discards_cache(self) -> None:
+        """On restart, a bigger rewrite of the same file must not be tailed onto stale data."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "logs"
+            cache_dir = Path(tmp) / "cache"
+            path = root / "run" / "events.out.tfevents.100"
+            write_scalar_records(path, [("old", 1, 1.0, 1000.0)])
+
+            def steps(store: LogStore, tag: str) -> list[int]:
+                batch = store.get_series_batch([("run", tag, None, None)])
+                return [p[0] for p in batch[0]["points"]]
+
+            def open_store() -> LogStore:
+                return LogStore(root, min_rescan_interval=0.0, cache_dir=cache_dir, workers=1)
+
+            live = open_store()
+            self.assertEqual(steps(live, "old"), [1])
+            write_scalar_records(path, [("new", 2, 2.0, 2000.0), ("new", 3, 3.0, 2001.0)])
+            restarted = open_store()
+            self.assertEqual(steps(restarted, "old"), [])
+            self.assertEqual(steps(restarted, "new"), [2, 3])
 
     def test_tf2_tensor_scalars_and_ignore_non_scalars(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -172,7 +199,7 @@ class TestTensorBoardMobileViewer(unittest.TestCase):
             store = LogStore(root, min_rescan_interval=0.0, cache_dir=None, workers=1)
             tags = [t["tag"] for t in store.get_tags()]
             self.assertEqual(tags, ["val/acc"])
-            pts = store.get_series_batch([("tf2_run", "val/acc", None)])[0]["points"]
+            pts = store.get_series_batch([("tf2_run", "val/acc", None, None)])[0]["points"]
             self.assertEqual(len(pts), 1)
             self.assertAlmostEqual(pts[0][1], 0.92, places=5)
 
@@ -190,14 +217,14 @@ class TestTensorBoardMobileViewer(unittest.TestCase):
                 fh.write(rec2[:10])
 
             store = LogStore(root, min_rescan_interval=0.0, cache_dir=None, workers=1)
-            pts = store.get_series_batch([("live_run", "train/loss", None)])[0]["points"]
+            pts = store.get_series_batch([("live_run", "train/loss", None, None)])[0]["points"]
             self.assertEqual(len(pts), 1)
             self.assertEqual(pts[0][0], 1)
 
             with ev_file.open("ab") as fh:
                 fh.write(rec2[10:])
 
-            inc = store.get_series_batch([("live_run", "train/loss", 1)])[0]["points"]
+            inc = store.get_series_batch([("live_run", "train/loss", 1, None)])[0]["points"]
             self.assertEqual(len(inc), 1)
             self.assertEqual(inc[0][0], 2)
             self.assertAlmostEqual(inc[0][1], 0.5, places=5)
@@ -304,5 +331,118 @@ class TestTensorBoardMobileViewer(unittest.TestCase):
             self.assertEqual(body[0]["points"][0][3], 0.0)
 
 
+class ConfigTest(unittest.TestCase):
+    def test_config_is_created_once_and_cli_overrides_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+                unset = vars(build_parser().parse_args([]))
+                first = vars(build_parser().parse_args(["--logdir", tmp, "--port", "9000"]))
+                _, new = load_settings(first)
+                self.assertEqual(new, {"logdir": [tmp], "bind": "127.0.0.1:9000"})
+                create_config(new)
+                saved = config_path().read_text()
+
+                cfg, new = load_settings(unset)
+                self.assertIsNone(new)
+                self.assertEqual((cfg["logdir"], cfg["bind"]), ([tmp], "127.0.0.1:9000"))
+
+                cli = vars(build_parser().parse_args(["--host", "::1"]))
+                self.assertEqual(load_settings(cli)[0]["bind"], "[::1]:9000")
+                self.assertEqual(split_bind("[::1]:9000"), ("::1", 9000))
+                self.assertEqual(config_path().read_text(), saved)
+
+                config_path().write_text('{"prot": 1}')
+                with self.assertRaises(ValueError):
+                    load_settings(unset)
+
+    def test_several_logdirs_prefix_run_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = [Path(tmp) / "a" / "logs", Path(tmp) / "b" / "logs"]
+            for d in dirs:
+                write_scalar_records(d / "run" / "events.out.tfevents.1", [("x", 1, 1.0, 1.0)])
+            store = LogStore([str(d) for d in dirs], cache_dir=None, workers=1)
+            self.assertEqual({r["run"] for r in store.get_runs()}, {"logs/run", "logs(2)/run"})
+
+
 if __name__ == "__main__":
     unittest.main()
+
+class TestRunBranches(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.wall_time = 1000.0
+
+    def write(self, index: int, steps: list[int], tag: str = "train/loss") -> None:
+        """One event file logging `steps`, valued file index * 1000 + step."""
+        records = []
+        for step in steps:
+            self.wall_time += 1.0
+            records.append((tag, step, float(index * 1000 + step), self.wall_time))
+        write_scalar_records(
+            self.root / "run" / f"events.out.tfevents.{index}", records, mode="ab"
+        )
+
+    def store(self) -> LogStore:
+        return LogStore(self.root, min_rescan_interval=0.0, cache_dir=None, workers=1)
+
+    def values(self, store: LogStore, branch: int | None, tag: str = "train/loss") -> list[int]:
+        points = store.get_series_batch([("run", tag, None, branch)])[0]["points"]
+        return [int(p[1]) for p in points]
+
+    def heads(self, store: LogStore) -> list[tuple[int, int, bool]]:
+        run = store.get_runs()[0]
+        return [(b["id"], b["max_step"], b["is_default"]) for b in run["branches"]]
+
+    def test_single_file_and_continuation_stay_one_branch(self) -> None:
+        self.write(1, [1, 2])
+        self.write(2, [3, 4])
+        store = self.store()
+        self.assertEqual(self.heads(store), [(1, 4, True)])
+        self.assertEqual(self.values(store, None), [1001, 1002, 2003, 2004])
+
+    def test_resume_shares_prefix_and_keeps_the_old_head(self) -> None:
+        self.write(1, [1, 2, 3, 4, 5])
+        self.write(2, [3, 4])
+        store = self.store()
+        self.assertEqual(self.heads(store), [(1, 5, False), (2, 4, True)])
+        self.assertEqual(store.get_runs()[0]["max_step"], 4)
+        self.assertEqual(self.values(store, None), [1001, 1002, 2003, 2004])
+        self.assertEqual(self.values(store, 1), [1001, 1002, 1003, 1004, 1005])
+        self.assertEqual(self.values(store, 99), self.values(store, None))
+
+    def test_full_restart_shares_nothing(self) -> None:
+        self.write(1, [0, 1, 2])
+        self.write(2, [0, 1])
+        store = self.store()
+        self.assertEqual(self.values(store, 2), [2000, 2001])
+        self.assertEqual(self.values(store, 1), [1000, 1001, 1002])
+
+    def test_three_rewinds_make_four_branches(self) -> None:
+        self.write(1, [1, 2, 3, 4, 5, 6])
+        self.write(2, [5, 6, 7])
+        self.write(3, [3, 4])  # further back than the previous rewind
+        self.write(4, [4, 5])
+        store = self.store()
+        self.assertEqual(
+            self.heads(store), [(1, 6, False), (2, 7, False), (3, 4, False), (4, 5, True)]
+        )
+        self.assertEqual(self.values(store, 2), [1001, 1002, 1003, 1004, 2005, 2006, 2007])
+        self.assertEqual(self.values(store, 4), [1001, 1002, 3003, 4004, 4005])
+
+    def test_tag_not_yet_logged_after_resume_is_cut_at_the_rewind(self) -> None:
+        self.write(1, [1, 2, 3, 4])
+        self.write(1, [2, 4], tag="val/loss")
+        self.write(2, [3])
+        self.assertEqual(self.values(self.store(), None, "val/loss"), [1002])
+
+    def test_live_rewind_adds_a_branch_and_refreshes_the_cache(self) -> None:
+        self.write(1, [1, 2, 3])
+        store = self.store()
+        self.assertEqual(self.values(store, None), [1001, 1002, 1003])
+        self.write(2, [2])
+        self.assertEqual(self.values(store, None), [1001, 2002])
+        self.write(2, [3])
+        self.assertEqual(self.values(store, None), [1001, 2002, 2003])
+        self.assertEqual(self.values(store, 1), [1001, 1002, 1003])
