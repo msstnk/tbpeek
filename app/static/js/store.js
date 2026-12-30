@@ -4,7 +4,7 @@ import { cacheKey, hashColor, seriesKey, tagGroupName } from "./format.js";
 import { computeBaseRangeBounds } from "./series-math.js";
 import { loadSettings } from "./settings.js";
 
-const STORAGE_KEY = "tb_mobile_viewer_state_v3";
+const STORAGE_KEY = "tbpeek_state_v1";
 export const HEIGHT_SCALES = [1, 1.5, 2]; // chart height toggle steps
 
 // Group display order: Pinned first (structural), then groups whose name
@@ -354,12 +354,7 @@ export class Store {
     this.pinned = new Set(raw && Array.isArray(raw.pinned) ? raw.pinned.filter(t => validTags.has(t)) : []);
     const ema = raw && Number.isFinite(raw.ema) ? Math.min(0.999, Math.max(0, raw.ema)) : 0;
     this.ema = Math.round(ema * 1000) / 1000;
-    // #11: outlierMode (backward compat: old hideOutliers:true → mode 1)
-    if (raw && raw.outlierMode !== undefined) {
-      this.outlierMode = [0, 1, 2].includes(Number(raw.outlierMode)) ? Number(raw.outlierMode) : 0;
-    } else {
-      this.outlierMode = (raw && raw.hideOutliers) ? 1 : 0;
-    }
+    this.outlierMode = raw && [0, 1, 2].includes(raw.outlierMode) ? raw.outlierMode : 0;
     this.baseRangeOnly = Boolean(raw && raw.baseRangeOnly);
     this.tagFilter = raw && ["any", "base", "none"].includes(raw.tagFilter) ? raw.tagFilter : "any";
     this.views = [];
@@ -377,9 +372,7 @@ export class Store {
           id: v.id,
           name: v.name,
           tags: vTags,
-          // ownAxes: how views were stored before Shared / Left / Right
-          axes: Object.fromEntries(Object.entries(v.axes ||
-            Object.fromEntries((v.ownAxes || []).slice(0, 2).map((t, i) => [t, i ? "right" : "left"])))
+          axes: Object.fromEntries(Object.entries(v.axes || {})
             .filter(([t, a]) => vTags.includes(t) && (a === "left" || a === "right"))),
           colors: perLine(v.colors, vTags, c => /^#[0-9a-fA-F]{6}$/.test(c)),
           lines: perLine(v.lines, vTags, k => ["solid", "dashed", "dotted", "halo"].includes(k)),

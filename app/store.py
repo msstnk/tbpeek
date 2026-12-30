@@ -1,7 +1,7 @@
 """Read-only, two-tier cached TensorBoard log store.
 
 Startup optimization:
-- Scans `logdir` for event files (excluding hidden dirs & outside symlinks).
+- Scans each `logdir` for event files (excluding hidden dirs & outside symlinks).
 - Checks `(size, mtime_ns)` against the lightweight SQLite metadata index
   (`meta_index.sqlite`). Unchanged files require ZERO event-file reads and
   ZERO series decompression at startup.
@@ -238,18 +238,31 @@ class LogStore:
 
     def __init__(
         self,
-        logdir: str | Path,
+        logdir: str | Path | list[str],
         min_rescan_interval: float = 1.0,
         cache_dir: str | Path | None = "auto",
         workers: int = 0,
     ) -> None:
-        raw_root = Path(logdir)
-        if not raw_root.exists() or not raw_root.is_dir():
-            raise ValueError(f"logdir does not exist or is not a directory: {logdir}")
-        self.root: Path = raw_root.resolve(strict=True)
+        self.roots: dict[str, Path] = {}  # run name prefix -> resolved logdir
+        logdirs = logdir if isinstance(logdir, list) else [logdir]
+        resolved: list[Path] = []
+        for d in logdirs:
+            if not Path(d).is_dir():
+                raise ValueError(f"logdir does not exist or is not a directory: {d}")
+            root = Path(d).resolve(strict=True)
+            if root not in resolved:
+                resolved.append(root)
+        for root in resolved:
+            # A single logdir keeps plain run names; several are told apart by folder name
+            prefix = root.name if len(resolved) > 1 else ""
+            n = 2
+            while prefix in self.roots:
+                prefix = f"{root.name}({n})"
+                n += 1
+            self.roots[prefix] = root
         self._min_rescan_interval = min_rescan_interval
         if cache_dir == "auto":
-            self.cache_dir: Path | None = default_cache_dir_for_logdir(self.root)
+            self.cache_dir: Path | None = default_cache_dir_for_logdir("\0".join(map(str, resolved)))
         elif cache_dir is None:
             self.cache_dir = None
         else:
@@ -357,11 +370,6 @@ class LogStore:
                     fstate.summarize()
                     fstate.series_loaded = True
                     loaded_from_cache = True
-                elif fstate.size >= c_offset:
-                    fstate.offset = c_offset
-                    fstate.next_seq_index = int(cached["next_seq_index"])
-                    fstate.max_wall_time = float(cached["max_wall_time"])
-                    fstate.tag_steps = cached["tag_steps"]
 
             if not loaded_from_cache:
                 records, new_offset, next_seq = read_event_file_incremental(
@@ -430,8 +438,8 @@ class LogStore:
         found: dict[str, tuple[Path, dict[str, Path]]] = {}
         visited_real_dirs: set[Path] = set()
 
-        def _walk(current_dir: Path, rel_parts: tuple[str, ...]) -> None:
-            if not _is_within_root(current_dir, self.root):
+        def _walk(current_dir: Path, root: Path, rel_parts: tuple[str, ...]) -> None:
+            if not _is_within_root(current_dir, root):
                 return
             try:
                 real_dir = current_dir.resolve(strict=True)
@@ -452,13 +460,13 @@ class LogStore:
                             if name.startswith("."):
                                 continue
                             sub_path = current_dir / name
-                            if _is_within_root(sub_path, self.root):
+                            if _is_within_root(sub_path, root):
                                 subdirs.append((name, sub_path))
                         elif name.startswith(EVENT_FILE_PREFIX) and entry.is_file(
                             follow_symlinks=True
                         ):
                             file_path = current_dir / name
-                            if _is_within_root(file_path, self.root):
+                            if _is_within_root(file_path, root):
                                 event_files[name] = file_path
             except OSError:
                 return
@@ -468,9 +476,10 @@ class LogStore:
                 found[run_name] = (current_dir, event_files)
 
             for sub_name, sub_path in sorted(subdirs, key=lambda x: x[0]):
-                _walk(sub_path, (*rel_parts, sub_name))
+                _walk(sub_path, root, (*rel_parts, sub_name))
 
-        _walk(self.root, ())
+        for prefix, root in self.roots.items():
+            _walk(root, root, (prefix,) if prefix else ())
         return found
 
     def _sync_run_files(
@@ -505,6 +514,7 @@ class LogStore:
                 continue
 
             changed_any = True
+            known = fstate is not None
             if fstate is None:
                 fstate = _EventFileState(filename=fname, path=fpath)
                 run_state.files[fname] = fstate
@@ -519,7 +529,8 @@ class LogStore:
                         size,
                         mtime_ns,
                         str(self.cache_dir) if self.cache_dir is not None else None,
-                    )
+                    ),
+                    resume=known,
                 )
                 fstate.apply_meta(meta)
                 fstate.series_loaded = False
@@ -675,11 +686,11 @@ class LogStore:
         requests: list[tuple],
         max_points: int = 1500,
     ) -> list[dict]:
-        """Return deduplicated and LTTB-downsampled series for requested (run, tag, after_step[, branch])."""
+        """Return deduplicated and LTTB-downsampled series for requested (run, tag, after_step, branch)."""
         with self._lock:
             self.refresh()
             results: list[dict] = []
-            for run_name, tag, after_step, *branch in requests:
+            for run_name, tag, after_step, branch in requests:
                 run_state = self._runs.get(run_name)
                 if run_state is None:
                     results.append(
@@ -694,7 +705,7 @@ class LogStore:
                     continue
 
                 # Lazy-loads the run's series only when requested
-                full_pts = self._series(run_state, branch[0] if branch else None, tag)
+                full_pts = self._series(run_state, branch, tag)
                 if after_step is not None and full_pts:
                     lo, hi = 0, len(full_pts)
                     while lo < hi:

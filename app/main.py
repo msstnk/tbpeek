@@ -35,7 +35,7 @@ class _RevalidatedStaticFiles(StaticFiles):
 
 
 def create_app(
-    logdir: str | Path,
+    logdir: str | Path | list[str],
     min_rescan_interval: float = 1.0,
     cache_dir: str | Path | None = "auto",
     workers: int = 0,

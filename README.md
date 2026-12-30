@@ -35,13 +35,27 @@ tbpeek is a smartphone-native, lightweight server I built so I can check TensorB
 uv run python -m app --logdir /path/to/logdir --port 8000 --host 0.0.0.0
 ```
 
+Settings are also read from `~/.config/tbpeek.json` (`$XDG_CONFIG_HOME/tbpeek.json`). If the file does not exist, it is created from the options given on the command line. If it exists, command line options override it for that launch and the file is left unchanged.
+
+```json
+{
+  "logdir": ["/path/to/logs", "/path/to/other-logs"],
+  "bind": "127.0.0.1:8000",
+  "workers": 0,
+  "cache_dir": null,
+  "no_cache": false
+}
+```
+
+With several logdirs, run names are prefixed with the logdir's folder name.
+
 | Option | Required | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--logdir` | Yes | — | Root directory recursively scanned for `events.out.tfevents.*` |
+| `--logdir` | Unless in the config | — | One or more root directories recursively scanned for `events.out.tfevents.*` |
 | `--port` | No | `8000` | HTTP server port |
 | `--host` | No | `127.0.0.1` | Bind address (use `0.0.0.0` behind a reverse proxy or on LAN) |
 | `--workers` | No | `0` (auto) | Startup multiprocessing worker count (`1` disables multiprocessing) |
-| `--cache-dir` | No | `~/.cache/tb_mobile_viewer/<hash>` | Custom persistent disk cache directory (outside `logdir`) |
+| `--cache-dir` | No | `~/.cache/tbpeek/<hash>` | Custom persistent disk cache directory (outside `logdir`) |
 | `--no-cache` | No | `false` | Disable persistent disk cache |
 
 ## AI Prediction
